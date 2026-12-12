@@ -18,6 +18,7 @@ pub struct Data {
     ai: AiClient,
     bot_owner_id: UserId,
     context_message_count: u8,
+    context_message_timeout: std::time::Duration,
     output_converter: OutputConverter,
     user_memory: UserMemoryStore,
 }
@@ -47,6 +48,7 @@ async fn main() -> Result<()> {
         ai: AiClient::new(config.ai)?,
         bot_owner_id: UserId::new(config.bot_owner_id),
         context_message_count: config.context_message_count,
+        context_message_timeout: config.context_message_timeout,
         output_converter: OutputConverter::default(),
         user_memory: UserMemoryStore::default(),
     };
@@ -68,6 +70,7 @@ async fn main() -> Result<()> {
                 tracing::info!(
                     bot = %ready.user.name,
                     context_messages = data.context_message_count,
+                    context_message_timeout_seconds = data.context_message_timeout.as_secs(),
                     "Discord roleplay bot is ready"
                 );
                 Ok(data)

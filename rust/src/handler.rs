@@ -290,6 +290,13 @@ async fn load_history(
 
     Ok(messages
         .into_iter()
+        .filter(|message| {
+            is_within_context_timeout(
+                &message.timestamp,
+                &current_message.timestamp,
+                data.context_message_timeout,
+            )
+        })
         .filter_map(|message| {
             if message.author.id == bot_id {
                 return nonempty(&message.content)
@@ -310,6 +317,18 @@ async fn load_history(
             })
         })
         .collect())
+}
+
+fn is_within_context_timeout(
+    message_timestamp: &serenity::Timestamp,
+    current_message_timestamp: &serenity::Timestamp,
+    timeout: Duration,
+) -> bool {
+    let age_seconds = current_message_timestamp
+        .unix_timestamp()
+        .saturating_sub(message_timestamp.unix_timestamp());
+
+    u64::try_from(age_seconds).is_ok_and(|age_seconds| age_seconds < timeout.as_secs())
 }
 
 async fn send_reply(ctx: &Context, message: &Message, content: &str) -> serenity::Result<()> {
@@ -451,6 +470,34 @@ mod tests {
             "你好 ，最近好嗎？"
         );
         assert_eq!(strip_bot_mention("只是提到名字", bot_id), "只是提到名字");
+    }
+
+    #[test]
+    fn context_timeout_excludes_messages_at_or_beyond_the_limit() {
+        let current_timestamp = serenity::Timestamp::from_unix_timestamp(1_000).unwrap();
+        let timeout = Duration::from_secs(300);
+        let timestamp = |seconds| serenity::Timestamp::from_unix_timestamp(seconds).unwrap();
+
+        assert!(is_within_context_timeout(
+            &timestamp(701),
+            &current_timestamp,
+            timeout
+        ));
+        assert!(is_within_context_timeout(
+            &current_timestamp,
+            &current_timestamp,
+            timeout
+        ));
+        assert!(!is_within_context_timeout(
+            &timestamp(700),
+            &current_timestamp,
+            timeout
+        ));
+        assert!(!is_within_context_timeout(
+            &timestamp(699),
+            &current_timestamp,
+            timeout
+        ));
     }
 
     #[test]

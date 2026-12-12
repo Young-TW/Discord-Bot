@@ -9,6 +9,7 @@ pub struct Config {
     pub bot_owner_id: u64,
     pub ai: AiConfig,
     pub context_message_count: u8,
+    pub context_message_timeout: Duration,
 }
 
 pub struct AiConfig {
@@ -58,6 +59,12 @@ impl Config {
             bail!("CONTEXT_MESSAGE_COUNT must be between 0 and 100");
         }
 
+        let context_message_timeout_seconds =
+            parse_env("CONTEXT_MESSAGE_TIMEOUT_SECONDS", 300_u64)?;
+        if context_message_timeout_seconds == 0 {
+            bail!("CONTEXT_MESSAGE_TIMEOUT_SECONDS must be greater than 0");
+        }
+
         let timeout_seconds = parse_env("AI_REQUEST_TIMEOUT_SECONDS", 60_u64)?;
         if timeout_seconds == 0 {
             bail!("AI_REQUEST_TIMEOUT_SECONDS must be greater than 0");
@@ -74,6 +81,7 @@ impl Config {
                 request_timeout: Duration::from_secs(timeout_seconds),
             },
             context_message_count,
+            context_message_timeout: Duration::from_secs(context_message_timeout_seconds),
         })
     }
 }
