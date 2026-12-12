@@ -4,6 +4,31 @@
 
 這個目錄是獨立的 Rust 專案，不需要執行或修改上層目錄的 Python bot。
 
+## 社群平台架構
+
+目前實際接入的平台仍是 Discord，但對話流程已與平台 I/O 分離：
+
+| 模組 | 職責 |
+| --- | --- |
+| `src/platform.rs` | 平台無關的使用者身分、觸發訊息、歷史訊息，以及 `ConversationContext`、`StreamingReply`、typing guard 介面。 |
+| `src/bot.rs` | 非主人 filter、歷史與記憶載入、AI 串流、輸出轉換及記憶更新順序；不引用 Poise 或 Serenity。 |
+| `src/discord.rs` | Discord 原生標注與回覆觸發、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
+| `src/main.rs` | 選擇並啟動 adapter；目前註冊 Discord `/ping` 並啟動 Discord gateway。 |
+| `src/config.rs` | 共用的 AI／persona／history 設定，以及獨立載入的 `DiscordConfig`。其他 adapter 不需要提供 `DISCORD_TOKEN`。 |
+
+使用者身分是 `(platform, native_id)`，原生 ID 對核心而言是不能假設為數字的字串。因此 Matrix MXID、Signal ACI 等 ID 不必轉換成 Discord snowflake，也不會和其他平台碰巧相同的 ID 共用記憶。各 adapter 仍須使用平台提供的穩定 ID 判斷主人，不能改以 username、顯示名稱或自稱判斷。多平台共用核心時，可把所有主人身分放入 `BotConfig::bot_owner_ids`。
+
+### 新增 Telegram／Matrix／Signal adapter
+
+1. 在自己的 adapter 處理連線、事件接收、原生 mention／reply 與 bot／self 訊息排除，再建立 `IncomingMessage`。不要把 Discord 的 `<@id>` 規則放進核心。
+2. 把觸發者與歷史訊息轉成帶平台命名空間的 `UserId` 和 `User`，並實作 `ConversationContext`。
+3. `load_history` 必須只取觸發事件之前最多 `message_count` 則最近訊息，以**舊到新**排列且不能重複目前訊息；再依相對於觸發訊息的時間差**嚴格小於** `timeout` 過濾。只有真人使用 `HistoryMessage::User`，只有這個 bot 自己的訊息使用 `Assistant`，其他 bot 與空文字要排除。可回傳錯誤表示歷史不可用；核心會記錄警告並只用當前訊息回覆。歷史數量設為 `0` 時核心不會呼叫 adapter。Telegram Bot API 沒有通用的歷史查詢，若需要相同功能，應由 adapter 自行維護明確的本地對話記錄，而不是假裝 API 能取得歷史。
+4. `send_text` 用於短回覆與錯誤回覆；`start_reply` 回傳的 `StreamingReply` 接收**截至目前完整的累積文字**。各平台自行處理訊息長度、原生回覆與安全標注設定。`Bot::respond_to_message` 已包含錯誤日誌與一次盡力而為的錯誤回覆，adapter 不必再複製 Discord 的錯誤處理。
+5. 平台支援編輯時，可在 `update` 節流編輯，並在 `finish` 強制同步最終文字。平台不支援或不宜逐段編輯時，應在 adapter 緩衝 `update`，於 `finish` 一次送出完整內容，不要每個 token 送一則訊息。
+6. typing 以 guard 生命週期管理；guard 被 drop 時必須停止或停止更新 typing 狀態。
+
+目前共用介面只涵蓋文字對話，尚未抽象附件、圖片、語音、reaction、slash command 或多平台帳號連結。新增第一個非 Discord adapter 時，應先用該平台的實際事件與傳輸能力檢查介面，再決定是否拆成 workspace crate 或用 Cargo features 隔離相依套件。
+
 ## 功能
 
 - 真正的 Discord `@bot` 標注會觸發，不會因為訊息只包含 bot 名字就回應。
@@ -81,6 +106,8 @@ cp .env.example .env
 每份使用者筆記都存放在 `memory/user/{username}.md`（從 `rust` 目錄啟動時即 `rust/memory/user/`）。檔名使用 Discord username，路徑特殊字元會以底線取代；`rust/.gitignore` 已排除這些個人資料。
 
 檔案第一行是 `<!-- discord-user-id: ... -->` 擁有者標記。Bot 以不變的 Discord user ID 辨識使用者，username 改變時會自動搬移檔案，避免改名後遺失筆記或被取得舊 username 的其他帳號繼承。若同名檔已屬於另一個 ID，會使用 `{username}-{user_id}.md` 防止覆蓋。手動編輯或刪除筆記時請保留／辨認這個標記。
+
+這次平台抽象沒有改變既有 Discord 檔名或標頭格式。其他平台使用 `<!-- platform-user-id: {"platform":"...","id":"..."} -->` JSON 擁有者標記；跨平台碰撞檔名為 `{username}-{platform}-{user_id}.md`，且相同原生 ID 在不同平台仍視為不同帳號；若清理後的 ID 檔名仍碰撞，會再追加數字序號而不是覆蓋既有筆記；過長的清理結果也會在 UTF-8 字元邊界安全截斷，避免超出檔案系統的檔名長度。
 
 Bot 回覆前會載入觸發者的筆記，回覆後再根據現有筆記與近期對話整理。筆記只應保存有充分證據的長期資訊，例如：
 
