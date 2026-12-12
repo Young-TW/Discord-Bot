@@ -1,0 +1,72 @@
+mod ai;
+mod config;
+mod handler;
+
+use anyhow::{Context, Result};
+use poise::serenity_prelude as serenity;
+use tracing_subscriber::EnvFilter;
+
+use crate::{ai::AiClient, config::Config};
+
+type Error = anyhow::Error;
+type PoiseContext<'a> = poise::Context<'a, Data, Error>;
+
+pub struct Data {
+    ai: AiClient,
+    context_message_count: u8,
+}
+
+#[poise::command(slash_command)]
+async fn ping(ctx: PoiseContext<'_>) -> Result<(), Error> {
+    ctx.say("Pong!").await?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    match dotenvy::dotenv() {
+        Ok(_) => {}
+        Err(error) if error.not_found() => {}
+        Err(error) => return Err(error).context("failed to load .env file"),
+    }
+
+    let config = Config::load()?;
+    let data = Data {
+        ai: AiClient::new(config.ai)?,
+        context_message_count: config.context_message_count,
+    };
+
+    let framework = poise::Framework::builder()
+        .options(poise::FrameworkOptions {
+            commands: vec![ping()],
+            event_handler: |framework, event| Box::pin(handler::event_handler(framework, event)),
+            ..Default::default()
+        })
+        .setup(move |ctx, ready, framework| {
+            Box::pin(async move {
+                poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                tracing::info!(
+                    bot = %ready.user.name,
+                    context_messages = data.context_message_count,
+                    "Discord roleplay bot is ready"
+                );
+                Ok(data)
+            })
+        })
+        .build();
+
+    let intents =
+        serenity::GatewayIntents::non_privileged() | serenity::GatewayIntents::MESSAGE_CONTENT;
+    let mut client = serenity::ClientBuilder::new(config.discord_token, intents)
+        .framework(framework)
+        .await
+        .context("failed to create Discord client")?;
+
+    client.start().await.context("Discord client stopped")
+}

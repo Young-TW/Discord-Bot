@@ -1,0 +1,21 @@
+[package]
+name = "discord-roleplay-bot"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "A Discord roleplay bot powered by an OpenAI-compatible API"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1.0"
+dotenvy = "0.15"
+poise = "0.7.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+serde_json = "1.0"

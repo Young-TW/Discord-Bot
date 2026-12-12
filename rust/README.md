@@ -1,0 +1,94 @@
+# Discord AI 角色扮演 Bot（Rust）
+
+使用 [serenity](https://crates.io/crates/serenity) 與 [poise](https://crates.io/crates/poise) 製作的 Discord bot。使用者明確標注 bot 後，bot 會依照角色設定與近期頻道訊息，以角色身分回應。
+
+這個目錄是獨立的 Rust 專案，不需要執行或修改上層目錄的 Python bot。
+
+## 功能
+
+- 只有真正的 Discord `@bot` 標注會觸發，不會因為訊息只包含 bot 名字就回應。
+- 忽略自己與其他 bot 的訊息，避免標注迴圈。
+- 讀取觸發訊息之前的近期聊天記錄，附上顯示名稱以區分說話者。
+- 呼叫 OpenAI 相容的 Chat Completions API（`POST /chat/completions`）。
+- AI 處理期間顯示「正在輸入…」。
+- 保留 Markdown；超過 2,000 個 Unicode 字元時安全拆成多則訊息。
+- 第一則回覆會引用觸發訊息，且 AI 輸出不能產生實際的使用者、角色或 `@everyone` 標注。
+- 提供 `/ping` 檢查 slash command 是否正常。
+
+目前只傳送文字與純文字聊天記錄給 AI，不處理圖片、附件或語音。
+
+## 需求
+
+- 建議使用目前 stable Rust；本專案已使用 Rust 1.95 完成驗證。Poise 本身的最低版本需求為 Rust 1.82，但新版相依套件可能需要較新的 toolchain。
+- 一個 Discord application/bot token。
+- OpenAI 或其他 OpenAI 相容服務的 API key 與模型名稱。
+
+## Discord 設定
+
+1. 在 [Discord Developer Portal](https://discord.com/developers/applications) 建立 application 與 bot。
+2. 在 **Bot > Privileged Gateway Intents** 開啟 **Message Content Intent**。
+3. 邀請 bot 時加入 `bot` 與 `applications.commands` scopes，並給予下列權限：
+   - View Channels
+   - Read Message History（近期聊天上下文需要）
+   - Send Messages
+   - Send Messages in Threads（若要在討論串使用）
+4. 若沒有 Read Message History 權限，bot 會記錄警告，並嘗試只使用觸發訊息回應。
+
+## 設定與啟動
+
+```bash
+cd rust
+cp .env.example .env
+```
+
+編輯 `.env`：
+
+| 變數 | 必填 | 說明 |
+| --- | --- | --- |
+| `DISCORD_TOKEN` | 是 | Discord bot token。 |
+| `OPENAI_API_KEY` | 是 | AI 服務的 API key，使用 Bearer authentication。 |
+| `OPENAI_BASE_URL` | 否 | API base URL，預設 `https://api.openai.com/v1`。不要包含 `/chat/completions`。 |
+| `OPENAI_MODEL` | 是 | 供應商提供的模型 ID。 |
+| `PERSONA_FILE` | 否 | 自訂角色設定檔路徑。未設定時優先使用 `persona.md`，不存在時再使用 `persona.txt`。 |
+| `CONTEXT_MESSAGE_COUNT` | 否 | 讀取目前訊息之前的訊息數，預設 `20`，範圍 `0`–`100`；設為 `0` 可停用記錄。 |
+| `AI_REQUEST_TIMEOUT_SECONDS` | 否 | AI 請求逾時秒數，預設 `60`。 |
+
+建議 AI endpoint 一律使用 HTTPS。對非本機位址使用純 HTTP 時，啟動過程會發出安全警告，因為 API key 與聊天內容可能在傳輸時暴露。
+
+`persona.md` 與 `persona.txt` 都可作為角色提示詞，前者支援 Markdown 格式且優先順序較高；`.txt` 保留作為 fallback。若同時存在兩個檔案，只會載入 `persona.md`。設定 `PERSONA_FILE` 則可明確指定其他路徑，此時不再自動選擇。角色設定只在啟動時載入，修改後需要重新啟動 bot。
+
+啟動：
+
+```bash
+cargo run
+```
+
+若系統沒有安裝 Rust，但有 Nix，可使用臨時 toolchain：
+
+```bash
+nix shell nixpkgs#cargo nixpkgs#rustc --command cargo run
+```
+
+在 Discord 中輸入：
+
+```text
+@你的bot 今天要不要一起去看電影？
+```
+
+只有標注而沒有其他文字時，bot 也會以角色身分主動回應。全域 slash command 可能需要一段時間才會出現。
+
+## 隱私與費用
+
+觸發時，角色設定、觸發訊息，以及設定數量內可讀取的近期頻道文字會傳給所設定的 AI 服務。請只在伺服器成員知悉並同意的環境啟用，並留意 AI 供應商的資料政策與 API 費用。Bot 本身不將對話寫入資料庫。
+
+請勿提交 `.env`、Discord token 或 API key；`rust/.gitignore` 已排除本機 `.env`。
+
+## 開發檢查
+
+```bash
+cargo fmt --check
+cargo test
+cargo clippy -- -D warnings
+```
+
+輸入日誌等級可以用 `RUST_LOG` 調整，例如 `RUST_LOG=info`。日誌不應包含 token、API key 或完整聊天內容。

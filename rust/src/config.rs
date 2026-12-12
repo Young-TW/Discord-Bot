@@ -1,0 +1,125 @@
+use std::{env, fs, path::PathBuf, time::Duration};
+
+use anyhow::{bail, Context, Result};
+
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
+pub struct Config {
+    pub discord_token: String,
+    pub ai: AiConfig,
+    pub context_message_count: u8,
+}
+
+pub struct AiConfig {
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub persona: String,
+    pub request_timeout: Duration,
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let discord_token = required_env("DISCORD_TOKEN")?;
+        let api_key = required_env("OPENAI_API_KEY")?;
+        let model = required_env("OPENAI_MODEL")?;
+        let base_url =
+            env::var("OPENAI_BASE_URL").unwrap_or_else(|_| DEFAULT_OPENAI_BASE_URL.to_owned());
+        let base_url = base_url.trim().trim_end_matches('/').to_owned();
+
+        if base_url.is_empty() {
+            bail!("OPENAI_BASE_URL must not be empty");
+        }
+
+        let persona_path = match env::var("PERSONA_FILE") {
+            Ok(path) if path.trim().is_empty() => bail!("PERSONA_FILE must not be empty"),
+            Ok(path) => PathBuf::from(path),
+            Err(env::VarError::NotPresent) => default_persona_path(),
+            Err(error) => return Err(error).context("failed to read PERSONA_FILE"),
+        };
+        let persona = fs::read_to_string(&persona_path)
+            .with_context(|| format!("failed to read persona file {}", persona_path.display()))?
+            .trim()
+            .to_owned();
+
+        if persona.is_empty() {
+            bail!("persona file {} must not be empty", persona_path.display());
+        }
+
+        let context_message_count = parse_env("CONTEXT_MESSAGE_COUNT", 20_u8)?;
+        if context_message_count > 100 {
+            bail!("CONTEXT_MESSAGE_COUNT must be between 0 and 100");
+        }
+
+        let timeout_seconds = parse_env("AI_REQUEST_TIMEOUT_SECONDS", 60_u64)?;
+        if timeout_seconds == 0 {
+            bail!("AI_REQUEST_TIMEOUT_SECONDS must be greater than 0");
+        }
+
+        Ok(Self {
+            discord_token,
+            ai: AiConfig {
+                api_key,
+                base_url,
+                model,
+                persona,
+                request_timeout: Duration::from_secs(timeout_seconds),
+            },
+            context_message_count,
+        })
+    }
+}
+
+fn default_persona_path() -> PathBuf {
+    preferred_persona_path(PathBuf::from("persona.md").is_file())
+}
+
+fn preferred_persona_path(markdown_exists: bool) -> PathBuf {
+    if markdown_exists {
+        PathBuf::from("persona.md")
+    } else {
+        PathBuf::from("persona.txt")
+    }
+}
+
+fn required_env(name: &str) -> Result<String> {
+    let value = env::var(name)
+        .with_context(|| format!("missing required environment variable {name}"))?
+        .trim()
+        .to_owned();
+
+    if value.is_empty() {
+        bail!("{name} must not be empty");
+    }
+
+    Ok(value)
+}
+
+fn parse_env<T>(name: &str, default: T) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    match env::var(name) {
+        Ok(value) => value
+            .parse()
+            .with_context(|| format!("invalid value for {name}")),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error).with_context(|| format!("failed to read {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_markdown_persona_and_falls_back_to_text() {
+        assert_eq!(
+            preferred_persona_path(true),
+            PathBuf::from("persona.md"),
+            "Markdown must win when both formats are available"
+        );
+        assert_eq!(preferred_persona_path(false), PathBuf::from("persona.txt"));
+    }
+}

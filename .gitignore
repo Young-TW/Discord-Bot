@@ -3,3 +3,6 @@ test/
 .idea/
 .vscode/
 .venv/
+.env
+persona.md
+
