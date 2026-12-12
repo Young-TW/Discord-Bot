@@ -6,6 +6,7 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 pub struct Config {
     pub discord_token: String,
+    pub bot_owner_id: u64,
     pub ai: AiConfig,
     pub context_message_count: u8,
 }
@@ -21,6 +22,12 @@ pub struct AiConfig {
 impl Config {
     pub fn load() -> Result<Self> {
         let discord_token = required_env("DISCORD_TOKEN")?;
+        let bot_owner_id = required_env("BOT_OWNER_DISCORD_ID")?
+            .parse::<u64>()
+            .context("BOT_OWNER_DISCORD_ID must be a valid Discord user ID")?;
+        if bot_owner_id == 0 {
+            bail!("BOT_OWNER_DISCORD_ID must be greater than 0");
+        }
         let api_key = required_env("OPENAI_API_KEY")?;
         let model = required_env("OPENAI_MODEL")?;
         let base_url =
@@ -58,6 +65,7 @@ impl Config {
 
         Ok(Self {
             discord_token,
+            bot_owner_id,
             ai: AiConfig {
                 api_key,
                 base_url,

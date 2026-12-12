@@ -9,12 +9,14 @@ use poise::serenity_prelude as serenity;
 use tracing_subscriber::EnvFilter;
 
 use crate::{ai::AiClient, config::Config, memory::UserMemoryStore, output::OutputConverter};
+use serenity::UserId;
 
 type Error = anyhow::Error;
 type PoiseContext<'a> = poise::Context<'a, Data, Error>;
 
 pub struct Data {
     ai: AiClient,
+    bot_owner_id: UserId,
     context_message_count: u8,
     output_converter: OutputConverter,
     user_memory: UserMemoryStore,
@@ -43,6 +45,7 @@ async fn main() -> Result<()> {
     let config = Config::load()?;
     let data = Data {
         ai: AiClient::new(config.ai)?,
+        bot_owner_id: UserId::new(config.bot_owner_id),
         context_message_count: config.context_message_count,
         output_converter: OutputConverter::default(),
         user_memory: UserMemoryStore::default(),

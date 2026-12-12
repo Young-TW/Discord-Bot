@@ -61,6 +61,27 @@ async fn respond_to_message(
     message: &Message,
     bot_id: UserId,
 ) -> Result<()> {
+    let prompt = strip_bot_mention(&message.content, bot_id);
+    if should_filter_non_owner(message.author.id, data.bot_owner_id, &prompt) {
+        match data.ai.should_use_unknown_reply(&prompt).await {
+            Ok(true) => {
+                let _typing = Typing::start(ctx.http.clone(), message.channel_id);
+                let reply = data.ai.unknown_topic_reply(&prompt).await?;
+                let reply = data.output_converter.to_taiwan_traditional(&reply)?;
+                send_reply(ctx, message, &reply).await?;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    error = ?error,
+                    user_id = message.author.id.get(),
+                    "failed to filter non-owner message; using normal reply flow"
+                );
+            }
+        }
+    }
+
     // Keep renewing Discord's typing indicator until the first text is sent.
     let mut typing = Some(Typing::start(ctx.http.clone(), message.channel_id));
 
@@ -76,7 +97,6 @@ async fn respond_to_message(
         }
     };
 
-    let prompt = strip_bot_mention(&message.content, bot_id);
     let should_update_memory = !prompt.is_empty();
     let prompt = if prompt.is_empty() {
         EMPTY_MESSAGE_PROMPT
@@ -337,6 +357,10 @@ fn should_respond(author_is_bot: bool, explicitly_mentioned: bool, replied_to_bo
     !author_is_bot && (explicitly_mentioned || replied_to_bot)
 }
 
+fn should_filter_non_owner(author_id: UserId, owner_id: UserId, prompt: &str) -> bool {
+    author_id != owner_id && !prompt.trim().is_empty()
+}
+
 fn is_reply_to_bot(referenced_author_id: Option<UserId>, bot_id: UserId) -> bool {
     referenced_author_id == Some(bot_id)
 }
@@ -388,6 +412,18 @@ mod tests {
         assert!(should_respond(false, true, true));
         assert!(!should_respond(false, false, false));
         assert!(!should_respond(true, true, true));
+    }
+
+    #[test]
+    fn only_nonempty_non_owner_messages_use_the_message_filter() {
+        let owner_id = UserId::new(42);
+        assert!(!should_filter_non_owner(owner_id, owner_id, "K3s 有料嗎？"));
+        assert!(should_filter_non_owner(
+            UserId::new(7),
+            owner_id,
+            "K3s 有料嗎？"
+        ));
+        assert!(!should_filter_non_owner(UserId::new(7), owner_id, "  \n "));
     }
 
     #[test]
