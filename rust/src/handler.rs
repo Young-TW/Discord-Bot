@@ -77,14 +77,32 @@ async fn respond_to_message(
     };
 
     let prompt = strip_bot_mention(&message.content, bot_id);
+    let should_update_memory = !prompt.is_empty();
     let prompt = if prompt.is_empty() {
         EMPTY_MESSAGE_PROMPT
     } else {
         prompt.as_str()
     };
-    history.push(ChatMessage::user(author_name(message), prompt));
+    let target_id = message.author.id.get();
+    let target_name = author_name(message);
+    history.push(ChatMessage::identified_user(target_name, target_id, prompt));
 
-    let deltas = data.ai.stream_reply(history).await?;
+    let user_memory = match data.user_memory.load(target_id, &message.author.name).await {
+        Ok(memory) => memory,
+        Err(error) => {
+            tracing::warn!(
+                error = ?error,
+                user_id = message.author.id.get(),
+                "failed to load user memory; responding without it"
+            );
+            String::new()
+        }
+    };
+
+    let deltas = data
+        .ai
+        .stream_reply(history.clone(), nonempty(&user_memory))
+        .await?;
     pin_mut!(deltas);
 
     let mut raw_reply = String::new();
@@ -111,7 +129,43 @@ async fn respond_to_message(
         let reply = data.output_converter.to_taiwan_traditional(&raw_reply)?;
         streaming_reply.finish(&reply).await?;
     }
+    typing.take();
 
+    if should_update_memory {
+        history.push(ChatMessage::assistant(raw_reply));
+        if let Err(error) =
+            update_user_memory(data, target_id, &message.author.name, target_name, &history).await
+        {
+            tracing::warn!(
+                error = ?error,
+                user_id = message.author.id.get(),
+                "failed to update user memory"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn update_user_memory(
+    data: &Data,
+    target_id: u64,
+    username: &str,
+    target_name: &str,
+    history: &[ChatMessage],
+) -> Result<()> {
+    // Reload while holding this user's lock so simultaneous mentions do not overwrite each other.
+    let _guard = data.user_memory.lock(target_id).await;
+    let current_memory = data.user_memory.load(target_id, username).await?;
+    if let Some(updated_memory) = data
+        .ai
+        .update_user_memory(target_id, target_name, history, &current_memory)
+        .await?
+    {
+        data.user_memory
+            .save(target_id, username, &updated_memory)
+            .await?;
+    }
     Ok(())
 }
 
@@ -227,7 +281,13 @@ async fn load_history(
             }
 
             let content = message.content_safe(&ctx.cache);
-            nonempty(&content).map(|content| ChatMessage::user(author_name(&message), content))
+            nonempty(&content).map(|content| {
+                ChatMessage::identified_user(
+                    author_name(&message),
+                    message.author.id.get(),
+                    content,
+                )
+            })
         })
         .collect())
 }
