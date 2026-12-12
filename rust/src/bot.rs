@@ -1,19 +1,21 @@
 use std::{collections::HashSet, time::Duration};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use futures_util::{pin_mut, TryStreamExt};
 
 use crate::{
-    ai::{AiClient, ChatMessage, PromptProfile},
+    ai::{AiClient, ChatMessage, PromptProfile, ReplyEvent},
     memory::UserMemoryStore,
     output::OutputConverter,
     platform::{
         ConversationContext, HistoryMessage, HistoryRequest, IncomingMessage, StreamingReply,
         UserId,
     },
+    tools::ToolRegistry,
 };
 
 const AI_ERROR_REPLY: &str = "抱歉，我現在有點恍神，沒辦法好好回應……請稍後再試一次。";
+const MAX_TOOL_CALLS_PER_REPLY: usize = 4;
 
 pub struct BotConfig {
     pub bot_owner_ids: HashSet<UserId>,
@@ -27,6 +29,7 @@ pub struct Bot {
     config: BotConfig,
     output_converter: OutputConverter,
     user_memory: UserMemoryStore,
+    tools: ToolRegistry,
 }
 
 impl Bot {
@@ -36,6 +39,7 @@ impl Bot {
             config,
             output_converter: OutputConverter::default(),
             user_memory: UserMemoryStore::default(),
+            tools: ToolRegistry,
         }
     }
 
@@ -145,29 +149,80 @@ impl Bot {
             }
         };
 
-        let deltas = self
-            .ai
-            .stream_reply(history.clone(), nonempty(&user_memory), &prompt_profile)
-            .await?;
-        pin_mut!(deltas);
-
+        let tools = self.tools.definitions();
+        let mut working_history = history.clone();
         let mut raw_reply = String::new();
         let mut streaming_reply: Option<Box<dyn StreamingReply>> = None;
+        let mut tool_call_count = 0;
 
-        while let Some(delta) = deltas.as_mut().try_next().await? {
-            raw_reply.push_str(&delta);
-            let reply = self.output_converter.to_taiwan_traditional(&raw_reply)?;
-            if reply.trim().is_empty() {
-                continue;
+        loop {
+            let deltas = self
+                .ai
+                .stream_reply(
+                    working_history.clone(),
+                    nonempty(&user_memory),
+                    &prompt_profile,
+                    &tools,
+                )
+                .await?;
+            pin_mut!(deltas);
+            let mut pending_tool_calls = None;
+
+            while let Some(event) = deltas.as_mut().try_next().await? {
+                match event {
+                    ReplyEvent::TextDelta(delta) => {
+                        raw_reply.push_str(&delta);
+                        let reply = self.output_converter.to_taiwan_traditional(&raw_reply)?;
+                        if reply.trim().is_empty() {
+                            continue;
+                        }
+
+                        if let Some(streaming_reply) = streaming_reply.as_mut() {
+                            streaming_reply.update(&reply).await?;
+                        } else {
+                            let mut new_reply = context.start_reply().await?;
+                            new_reply.update(&reply).await?;
+                            streaming_reply = Some(new_reply);
+                            typing.take();
+                        }
+                    }
+                    ReplyEvent::ToolCalls(tool_calls) => {
+                        pending_tool_calls = Some(tool_calls);
+                    }
+                }
             }
 
-            if let Some(streaming_reply) = streaming_reply.as_mut() {
-                streaming_reply.update(&reply).await?;
-            } else {
-                let mut new_reply = context.start_reply().await?;
-                new_reply.update(&reply).await?;
-                streaming_reply = Some(new_reply);
-                typing.take();
+            let Some(tool_calls) = pending_tool_calls else {
+                break;
+            };
+            if !raw_reply.trim().is_empty() {
+                bail!("AI returned both text and tool calls in one reply");
+            }
+
+            tool_call_count += tool_calls.len();
+            if tool_call_count > MAX_TOOL_CALLS_PER_REPLY {
+                bail!("AI exceeded the tool call limit for one reply");
+            }
+
+            working_history.push(ChatMessage::assistant_tool_calls(tool_calls.clone()));
+            for call in tool_calls {
+                tracing::info!(
+                    tool = %call.function.name,
+                    conversation_id = %message.conversation_id,
+                    "executing AI tool"
+                );
+                let result = match self.tools.execute(&call) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = ?error,
+                            tool = %call.function.name,
+                            "AI tool execution failed"
+                        );
+                        serde_json::json!({ "error": error.to_string() }).to_string()
+                    }
+                };
+                working_history.push(ChatMessage::tool_result(call.id, result));
             }
         }
 
@@ -256,12 +311,12 @@ fn should_filter_non_owner(author_id: &UserId, owner_ids: &HashSet<UserId>, prom
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
     };
 
     use super::*;
@@ -273,11 +328,35 @@ mod tests {
     #[derive(Default)]
     struct TestConversation {
         sent: Mutex<Vec<String>>,
+        replies: Arc<Mutex<Vec<String>>>,
     }
 
     struct TestTyping;
 
     impl TypingIndicator for TestTyping {}
+
+    struct TestStreamingReply {
+        replies: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TestStreamingReply {
+        fn record(&mut self, content: &str) {
+            *self.replies.lock().unwrap() = vec![content.to_owned()];
+        }
+    }
+
+    #[async_trait]
+    impl StreamingReply for TestStreamingReply {
+        async fn update(&mut self, content: &str) -> Result<()> {
+            self.record(content);
+            Ok(())
+        }
+
+        async fn finish(&mut self, content: &str) -> Result<()> {
+            self.record(content);
+            Ok(())
+        }
+    }
 
     #[async_trait]
     impl ConversationContext for TestConversation {
@@ -295,8 +374,43 @@ mod tests {
         }
 
         async fn start_reply(&self) -> Result<Box<dyn StreamingReply>> {
-            unreachable!("the failed AI response must not start a streamed reply")
+            Ok(Box::new(TestStreamingReply {
+                replies: Arc::clone(&self.replies),
+            }))
         }
+    }
+
+    async fn read_json_request(stream: &mut TcpStream) -> serde_json::Value {
+        let mut request = Vec::new();
+        let (header_end, content_length) = loop {
+            if let Some(header_end) = request
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|position| position + 4)
+            {
+                let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
+                let content_length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                    .unwrap();
+                break (header_end, content_length);
+            }
+
+            let mut chunk = [0; 4096];
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "connection closed before request headers");
+            request.extend_from_slice(&chunk[..count]);
+        };
+
+        while request.len() < header_end + content_length {
+            let mut chunk = [0; 4096];
+            let count = stream.read(&mut chunk).await.unwrap();
+            assert!(count > 0, "connection closed before request body");
+            request.extend_from_slice(&chunk[..count]);
+        }
+        serde_json::from_slice(&request[header_end..header_end + content_length]).unwrap()
     }
 
     #[test]
@@ -394,6 +508,7 @@ mod tests {
                     .join("opencode")
                     .join(format!("bot-fallback-test-{}", std::process::id())),
             ),
+            tools: ToolRegistry,
         };
         let context = TestConversation::default();
         let message = IncomingMessage::new(
@@ -414,5 +529,128 @@ mod tests {
             vec![AI_ERROR_REPLY.to_owned()]
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_calls_are_executed_and_returned_before_the_final_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let tool_chunk = serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "content": null,
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call-time",
+                            "type": "function",
+                            "function": {
+                                "name": "get_current_time",
+                                "arguments": "{}"
+                            }
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            });
+            let final_chunk = serde_json::json!({
+                "choices": [{"delta": {"content": "現在是台灣時間午夜。"}}]
+            });
+            let responses = [
+                format!("data: {tool_chunk}\n\ndata: [DONE]\n\n"),
+                format!("data: {final_chunk}\n\ndata: [DONE]\n\n"),
+            ];
+            let mut requests = Vec::new();
+
+            for response in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                requests.push(read_json_request(&mut stream).await);
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.len()
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+
+        let user_id = UserId::new("test", "user-1");
+        let bot = Bot {
+            ai: AiClient::new(AiConfig {
+                api_key: "test-key".to_owned(),
+                base_url: format!("http://{address}"),
+                model: "test-model".to_owned(),
+                persona: "test persona".to_owned(),
+                request_timeout: Duration::from_secs(1),
+            })
+            .unwrap(),
+            config: BotConfig {
+                bot_owner_ids: HashSet::from([user_id.clone()]),
+                context_message_count: 0,
+                context_message_timeout: Duration::from_secs(300),
+            },
+            output_converter: OutputConverter::default(),
+            user_memory: UserMemoryStore::new(
+                std::env::temp_dir()
+                    .join("opencode")
+                    .join(format!("bot-tool-test-{}", std::process::id())),
+            ),
+            tools: ToolRegistry,
+        };
+        let context = TestConversation::default();
+        let message = IncomingMessage::new(
+            User {
+                id: user_id,
+                username: "test-user".to_owned(),
+                display_name: "Test User".to_owned(),
+            },
+            // Avoid the separate memory-update request in this two-response test.
+            "",
+            "room-1",
+            "event-1",
+        );
+
+        bot.respond_to_message(&context, message).await;
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["tool_choice"], "auto");
+        assert_eq!(
+            requests[0]["tools"][0]["function"]["name"],
+            "get_current_time"
+        );
+
+        let messages = requests[1]["messages"].as_array().unwrap();
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["tool_calls"][0]["id"], "call-time");
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["name"],
+            "get_current_time"
+        );
+
+        let tool_message = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool_message["tool_call_id"], "call-time");
+        let result: serde_json::Value =
+            serde_json::from_str(tool_message["content"].as_str().unwrap()).unwrap();
+        assert_eq!(result["timezone"], "Asia/Taipei");
+        assert_eq!(result["utc_offset"], "+08:00");
+        let time = result["time"].as_str().unwrap();
+        assert_eq!(time.len(), 8);
+        assert_eq!(&time[2..3], ":");
+        assert_eq!(&time[5..6], ":");
+        assert!(time[..2].parse::<u8>().unwrap() < 24);
+
+        assert!(context.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            context.replies.lock().unwrap().clone(),
+            vec!["現在是臺灣時間午夜。".to_owned()]
+        );
     }
 }

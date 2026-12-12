@@ -1,10 +1,16 @@
+use std::collections::BTreeMap;
+
 use anyhow::{anyhow, bail, Context, Result};
 use async_stream::try_stream;
 use futures_util::Stream;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
-use crate::{config::AiConfig, platform::UserId};
+use crate::{
+    config::AiConfig,
+    platform::UserId,
+    tools::{ToolCall, ToolDefinition},
+};
 
 const NO_MEMORY_CHANGE: &str = "NO_CHANGE";
 const MAX_USER_MEMORY_CHARS: usize = 8_000;
@@ -18,12 +24,18 @@ pub enum Role {
     System,
     User,
     Assistant,
+    Tool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ChatMessage {
     pub role: Role,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
     #[serde(skip)]
     pub author_id: Option<UserId>,
 }
@@ -33,6 +45,8 @@ impl ChatMessage {
         Self {
             role: Role::System,
             content,
+            tool_calls: None,
+            tool_call_id: None,
             author_id: None,
         }
     }
@@ -41,6 +55,8 @@ impl ChatMessage {
         Self {
             role: Role::User,
             content: format_user_content(author_name, content),
+            tool_calls: None,
+            tool_call_id: None,
             author_id: None,
         }
     }
@@ -49,6 +65,8 @@ impl ChatMessage {
         Self {
             role: Role::User,
             content: format_user_content(author_name, content),
+            tool_calls: None,
+            tool_call_id: None,
             author_id: Some(author_id),
         }
     }
@@ -57,9 +75,37 @@ impl ChatMessage {
         Self {
             role: Role::Assistant,
             content,
+            tool_calls: None,
+            tool_call_id: None,
             author_id: None,
         }
     }
+
+    pub fn assistant_tool_calls(tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_calls: Some(tool_calls),
+            tool_call_id: None,
+            author_id: None,
+        }
+    }
+
+    pub fn tool_result(tool_call_id: String, content: String) -> Self {
+        Self {
+            role: Role::Tool,
+            content,
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id),
+            author_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyEvent {
+    TextDelta(String),
+    ToolCalls(Vec<ToolCall>),
 }
 
 /// Platform wording used in prompts without coupling the AI transport to one chat service.
@@ -120,7 +166,8 @@ impl AiClient {
         history: Vec<ChatMessage>,
         user_memory: Option<&str>,
         prompt_profile: &PromptProfile,
-    ) -> Result<impl Stream<Item = Result<String>>> {
+        tools: &[ToolDefinition],
+    ) -> Result<impl Stream<Item = Result<ReplyEvent>>> {
         let mut messages = Vec::with_capacity(history.len() + 2);
         messages.push(ChatMessage::system(self.system_prompt(prompt_profile)));
         if let Some(memory) = user_memory.filter(|memory| !memory.trim().is_empty()) {
@@ -132,6 +179,8 @@ impl AiClient {
             model: &self.model,
             messages: &messages,
             stream: true,
+            tools,
+            tool_choice: (!tools.is_empty()).then_some("auto"),
         };
 
         let response = tokio::time::timeout(
@@ -156,6 +205,7 @@ impl AiClient {
             let mut response = response;
             let mut decoder = SseDecoder::default();
             let mut received_content = String::new();
+            let mut pending_tool_calls = BTreeMap::new();
             let mut done = false;
             let mut eof = false;
 
@@ -186,20 +236,29 @@ impl AiClient {
                     }
 
                     for choice in completion.choices {
-                        if let Some(delta) = choice
-                            .delta
-                            .content
-                            .filter(|content| !content.is_empty())
-                        {
-                            received_content.push_str(&delta);
-                            yield delta;
+                        let delta = choice.delta;
+                        if let Some(content) = delta.content.filter(|content| !content.is_empty()) {
+                            received_content.push_str(&content);
+                            yield ReplyEvent::TextDelta(content);
+                        }
+                        for tool_call in delta.tool_calls {
+                            pending_tool_calls
+                                .entry(tool_call.index)
+                                .or_insert_with(PendingToolCall::default)
+                                .merge(tool_call)?;
                         }
                     }
                 }
             }
 
-            if received_content.trim().is_empty() {
-                Err(anyhow!("AI API returned no text content"))?;
+            let tool_calls = pending_tool_calls
+                .into_values()
+                .map(PendingToolCall::finish)
+                .collect::<Result<Vec<_>>>()?;
+            if !tool_calls.is_empty() {
+                yield ReplyEvent::ToolCalls(tool_calls);
+            } else if received_content.trim().is_empty() {
+                Err(anyhow!("AI API returned no text content or tool calls"))?;
             }
         })
     }
@@ -249,6 +308,8 @@ impl AiClient {
             ChatMessage {
                 role: Role::User,
                 content: memory_update_prompt(target_id, target_name, history, current_memory),
+                tool_calls: None,
+                tool_call_id: None,
                 author_id: None,
             },
         ];
@@ -261,6 +322,8 @@ impl AiClient {
             model: &self.model,
             messages,
             stream: false,
+            tools: &[],
+            tool_choice: None,
         };
         let response = self
             .client
@@ -298,6 +361,7 @@ impl AiClient {
              - 近期群聊由多位使用者組成，user 訊息會以「顯示名稱: 內容」標示；名字代表說話者，不是你要扮演的角色。\n\
              - 回應最後一位標注你的使用者，並適度參考前文。除非有需要，不要重述聊天記錄。\n\
              - 直接輸出聊天內容，不要加上自己的名字前綴，也不要解釋你正在角色扮演。\n\
+             - 使用者詢問目前時間、今天日期或星期時，必須使用提供的工具取得台灣時間，不要猜測。\n\
              - 使用與觸發訊息相同的語言，但角色設定另有要求時除外。保持簡潔自然，預設不超過數段。",
             prompt_profile.platform_name, self.persona
         )
@@ -399,6 +463,7 @@ fn memory_update_prompt(
             Role::System => "系統",
             Role::User => "使用者",
             Role::Assistant => "Bot",
+            Role::Tool => "工具",
         };
         transcript.push_str(role);
         if let Some(author_id) = message.author_id.as_ref() {
@@ -457,6 +522,14 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
     stream: bool,
+    #[serde(skip_serializing_if = "no_tools")]
+    tools: &'a [ToolDefinition],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a str>,
+}
+
+fn no_tools(tools: &[ToolDefinition]) -> bool {
+    tools.is_empty()
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,12 +551,75 @@ struct ChatCompletionChunk {
 
 #[derive(Debug, Deserialize)]
 struct StreamingChoice {
-    delta: ResponseMessage,
+    delta: StreamingMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamingMessage {
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<StreamingToolCall>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ResponseMessage {
     content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamingToolCall {
+    index: usize,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    function: Option<StreamingFunctionCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamingFunctionCall {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl PendingToolCall {
+    fn merge(&mut self, chunk: StreamingToolCall) -> Result<()> {
+        if chunk.kind.as_deref().is_some_and(|kind| kind != "function") {
+            bail!("AI API returned an unsupported streaming tool call type");
+        }
+        if let Some(id) = chunk.id.filter(|id| !id.is_empty()) {
+            if !self.id.is_empty() && self.id != id {
+                bail!("AI API changed a tool call ID within one index");
+            }
+            self.id = id;
+        }
+
+        if let Some(function) = chunk.function {
+            if let Some(name) = function.name.filter(|name| !name.is_empty()) {
+                if !self.name.is_empty() && self.name != name {
+                    bail!("AI API changed a tool name within one index");
+                }
+                self.name = name;
+            }
+            if let Some(arguments) = function.arguments {
+                self.arguments.push_str(&arguments);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ToolCall> {
+        if self.id.is_empty() || self.name.is_empty() {
+            bail!("AI API returned an incomplete tool call");
+        }
+        Ok(ToolCall::function(self.id, self.name, self.arguments))
+    }
 }
 
 /// Incrementally decodes server-sent events without assuming that an HTTP chunk
@@ -663,16 +799,59 @@ mod tests {
         let client = AiClient::new(test_config(base_url, request_timeout)).unwrap();
 
         let deltas = client
-            .stream_reply(Vec::new(), None, &discord_prompt())
+            .stream_reply(Vec::new(), None, &discord_prompt(), &[])
             .await
             .unwrap();
         futures_util::pin_mut!(deltas);
         let mut reply = String::new();
-        while let Some(delta) = deltas.try_next().await.unwrap() {
-            reply.push_str(&delta);
+        while let Some(event) = deltas.try_next().await.unwrap() {
+            match event {
+                ReplyEvent::TextDelta(delta) => reply.push_str(&delta),
+                ReplyEvent::ToolCalls(_) => panic!("the text-only response returned a tool call"),
+            }
         }
 
         assert_eq!(reply, "你好");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_accumulates_fragmented_tool_calls_by_index() {
+        let (base_url, server) = spawn_sse_server(vec![
+            (
+                Duration::ZERO,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-time","type":"function","function":{"name":"get_current_time","arguments":"{"}}]}}]}"#,
+            ),
+            (
+                Duration::ZERO,
+                "\n\n",
+            ),
+            (
+                Duration::ZERO,
+                r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            ),
+            (Duration::ZERO, "\n\ndata: [DONE]\n\n"),
+        ])
+        .await;
+        let client = AiClient::new(test_config(base_url, Duration::from_secs(1))).unwrap();
+        let deltas = client
+            .stream_reply(Vec::new(), None, &discord_prompt(), &[])
+            .await
+            .unwrap();
+        futures_util::pin_mut!(deltas);
+        let mut events = Vec::new();
+        while let Some(event) = deltas.try_next().await.unwrap() {
+            events.push(event);
+        }
+
+        assert_eq!(
+            events,
+            vec![ReplyEvent::ToolCalls(vec![ToolCall::function(
+                "call-time".to_owned(),
+                "get_current_time".to_owned(),
+                "{}".to_owned(),
+            )])]
+        );
         server.await.unwrap();
     }
 
@@ -686,7 +865,7 @@ mod tests {
         let client = AiClient::new(test_config(base_url, Duration::from_millis(50))).unwrap();
 
         let deltas = client
-            .stream_reply(Vec::new(), None, &discord_prompt())
+            .stream_reply(Vec::new(), None, &discord_prompt(), &[])
             .await
             .unwrap();
         futures_util::pin_mut!(deltas);
@@ -819,6 +998,30 @@ mod tests {
     }
 
     #[test]
+    fn tool_messages_keep_call_ids_in_the_expected_protocol_positions() {
+        let call = ToolCall::function(
+            "call-time".to_owned(),
+            "get_current_time".to_owned(),
+            "{}".to_owned(),
+        );
+        let assistant =
+            serde_json::to_value(ChatMessage::assistant_tool_calls(vec![call.clone()])).unwrap();
+        assert_eq!(assistant["role"], "assistant");
+        assert!(assistant.get("content").is_none());
+        assert_eq!(assistant["tool_calls"][0]["id"], "call-time");
+        assert_eq!(assistant["tool_calls"][0]["type"], "function");
+
+        let result = serde_json::to_value(ChatMessage::tool_result(
+            call.id,
+            "{\"time\":\"00:05:09\"}".to_owned(),
+        ))
+        .unwrap();
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], "call-time");
+        assert_eq!(result["content"], "{\"time\":\"00:05:09\"}");
+    }
+
+    #[test]
     fn response_accepts_regular_chat_completion_content() {
         let response: ChatCompletionResponse = serde_json::from_str(
             r#"{"choices":[{"message":{"role":"assistant","content":"你好"}}]}"#,
@@ -833,9 +1036,31 @@ mod tests {
             model: "test-model",
             messages: &[],
             stream: true,
+            tools: &[],
+            tool_choice: None,
         };
         let json = serde_json::to_value(request).unwrap();
         assert_eq!(json["stream"], true);
+        assert!(json.get("tools").is_none());
+        assert!(json.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn request_serializes_native_function_tools() {
+        let tools = crate::tools::ToolRegistry.definitions();
+        let request = ChatCompletionRequest {
+            model: "test-model",
+            messages: &[],
+            stream: true,
+            tools: &tools,
+            tool_choice: Some("auto"),
+        };
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json["tool_choice"], "auto");
+        assert_eq!(json["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(json["tools"][0]["type"], "function");
+        assert_eq!(json["tools"][0]["function"]["name"], "get_current_time");
+        assert_eq!(json["tools"][1]["function"]["name"], "get_current_date");
     }
 
     #[test]

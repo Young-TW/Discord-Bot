@@ -5,6 +5,7 @@ mod discord;
 mod memory;
 mod output;
 mod platform;
+mod tools;
 
 use anyhow::{Context, Result};
 use poise::serenity_prelude as serenity;

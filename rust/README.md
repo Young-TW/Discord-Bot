@@ -11,7 +11,8 @@
 | 模組 | 職責 |
 | --- | --- |
 | `src/platform.rs` | 平台無關的使用者身分、觸發訊息、歷史訊息，以及 `ConversationContext`、`StreamingReply`、typing guard 介面。 |
-| `src/bot.rs` | 非主人 filter、歷史與記憶載入、AI 串流、輸出轉換及記憶更新順序；不引用 Poise 或 Serenity。 |
+| `src/bot.rs` | 非主人 filter、歷史與記憶載入、AI 串流、工具執行回合、輸出轉換及記憶更新順序；不引用 Poise 或 Serenity。 |
+| `src/tools.rs` | 原生 tool calling 的工具描述、參數驗證與本機執行；目前提供台灣時間與日期。 |
 | `src/discord.rs` | Discord 原生標注與回覆觸發、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
 | `src/main.rs` | 選擇並啟動 adapter；目前註冊 Discord `/ping` 並啟動 Discord gateway。 |
 | `src/config.rs` | 共用的 AI／persona／history 設定，以及獨立載入的 `DiscordConfig`。其他 adapter 不需要提供 `DISCORD_TOKEN`。 |
@@ -39,6 +40,7 @@
 - 對話後使用 AI 整理筆記，不記錄單次戰績、日期行程或臨時狀態等瑣事。
 - 以 Discord user ID 辨識 bot 主人。非主人的訊息會先依發言意圖分類；索取技術資料、分析或建議時，以同一角色設定生成貼近主題的簡短回應，不讀取近期聊天記錄或長期筆記。單純狀態回報與日常對話仍正常回覆。
 - 以串流模式呼叫 OpenAI 相容的 Chat Completions API（`POST /chat/completions`），逐段接收文字。
+- 支援原生 function/tool calling；`get_current_time` 回傳台灣標準時間（`Asia/Taipei`、GMT+8）的 24 時制 `HH:mm:ss`，`get_current_date` 回傳 `YYYY-MM-DD` 與星期。
 - AI 處理期間顯示「正在輸入…」，收到第一段文字後立即送出回覆。
 - 後續文字透過 Discord 編輯訊息 API 更新，最多每秒編輯一次，避免逐 token 請求觸發速率限制；完成時會強制同步最終內容。
 - AI 回覆會先經過 OpenCC 相容的 `s2twp` 轉換，將簡體中文轉為台灣繁體字與用語，再送出或編輯。
@@ -52,7 +54,7 @@
 
 - 建議使用目前 stable Rust；本專案已使用 Rust 1.95 完成驗證。Poise 本身的最低版本需求為 Rust 1.82，但新版相依套件可能需要較新的 toolchain。
 - 一個 Discord application/bot token。
-- OpenAI 或其他 OpenAI 相容服務的 API key 與模型名稱。
+- OpenAI 或其他 OpenAI 相容服務的 API key 與模型名稱。正常回覆流程會提供時間與日期工具，因此模型及供應商必須支援 Chat Completions 原生 function/tool calling。
 
 ## Discord 設定
 
