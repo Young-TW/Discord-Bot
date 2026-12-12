@@ -66,12 +66,13 @@ pub struct AiClient {
     endpoint: Url,
     model: String,
     persona: String,
+    request_timeout: std::time::Duration,
 }
 
 impl AiClient {
     pub fn new(config: AiConfig) -> Result<Self> {
         let client = Client::builder()
-            .timeout(config.request_timeout)
+            .connect_timeout(config.request_timeout)
             .build()
             .context("failed to build AI HTTP client")?;
 
@@ -85,6 +86,7 @@ impl AiClient {
             endpoint,
             model: config.model,
             persona: config.persona,
+            request_timeout: config.request_timeout,
         })
     }
 
@@ -106,20 +108,24 @@ impl AiClient {
             stream: true,
         };
 
-        let response = self
-            .client
-            .post(self.endpoint.clone())
-            .bearer_auth(&self.api_key)
-            .json(&request)
-            .send()
-            .await
-            .context("failed to call AI API")?;
+        let response = tokio::time::timeout(
+            self.request_timeout,
+            self.client
+                .post(self.endpoint.clone())
+                .bearer_auth(&self.api_key)
+                .json(&request)
+                .send(),
+        )
+        .await
+        .context("timed out waiting for AI API response headers")?
+        .context("failed to call AI API")?;
 
         let status = response.status();
         if !status.is_success() {
             bail!("AI API returned HTTP {status}");
         }
 
+        let request_timeout = self.request_timeout;
         Ok(try_stream! {
             let mut response = response;
             let mut decoder = SseDecoder::default();
@@ -128,11 +134,12 @@ impl AiClient {
             let mut eof = false;
 
             while !done && !eof {
-                let events = match response
-                    .chunk()
+                // Apply the timeout to each read, rather than to the whole generation.
+                let chunk = tokio::time::timeout(request_timeout, response.chunk())
                     .await
-                    .context("failed to read AI API response stream")?
-                {
+                    .context("timed out waiting for AI API response stream")?
+                    .context("failed to read AI API response stream")?;
+                let events = match chunk {
                     Some(chunk) => decoder.push_chunk(&chunk)?,
                     None => {
                         eof = true;
@@ -463,7 +470,100 @@ fn format_user_content(author_name: &str, content: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use futures_util::TryStreamExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
     use super::*;
+
+    fn test_config(base_url: String, request_timeout: Duration) -> AiConfig {
+        AiConfig {
+            api_key: "test-key".to_owned(),
+            base_url,
+            model: "test-model".to_owned(),
+            persona: "test persona".to_owned(),
+            request_timeout,
+        }
+    }
+
+    async fn spawn_sse_server(
+        parts: Vec<(Duration, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+
+            for (delay, part) in parts {
+                tokio::time::sleep(delay).await;
+                stream.write_all(part.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn active_stream_can_outlast_the_read_timeout() {
+        let request_timeout = Duration::from_millis(400);
+        let (base_url, server) = spawn_sse_server(vec![
+            (
+                Duration::ZERO,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n\n",
+            ),
+            (
+                Duration::from_millis(250),
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n\n",
+            ),
+            (Duration::from_millis(250), "data: [DONE]\n\n"),
+        ])
+        .await;
+        let client = AiClient::new(test_config(base_url, request_timeout)).unwrap();
+
+        let deltas = client.stream_reply(Vec::new()).await.unwrap();
+        futures_util::pin_mut!(deltas);
+        let mut reply = String::new();
+        while let Some(delta) = deltas.try_next().await.unwrap() {
+            reply.push_str(&delta);
+        }
+
+        assert_eq!(reply, "你好");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_stream_times_out_instead_of_hanging() {
+        let (base_url, server) = spawn_sse_server(vec![(
+            Duration::from_secs(5),
+            "data: {\"choices\":[{\"delta\":{\"content\":\"太晚了\"}}]}\n\n",
+        )])
+        .await;
+        let client = AiClient::new(test_config(base_url, Duration::from_millis(50))).unwrap();
+
+        let deltas = client.stream_reply(Vec::new()).await.unwrap();
+        futures_util::pin_mut!(deltas);
+        let error = deltas.try_next().await.unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "timed out waiting for AI API response stream"
+        );
+        server.abort();
+        let _ = server.await;
+    }
 
     #[test]
     fn user_content_keeps_speaker_identity_on_one_line() {

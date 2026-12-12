@@ -56,7 +56,7 @@ cp .env.example .env
 | `OPENAI_MODEL` | 是 | 供應商提供的模型 ID。 |
 | `PERSONA_FILE` | 否 | 自訂角色設定檔路徑。未設定時優先使用 `persona.md`，不存在時再使用 `persona.txt`。 |
 | `CONTEXT_MESSAGE_COUNT` | 否 | 讀取目前訊息之前的訊息數，預設 `20`，範圍 `0`–`100`；設為 `0` 可停用記錄。 |
-| `AI_REQUEST_TIMEOUT_SECONDS` | 否 | AI 請求逾時秒數，預設 `60`。 |
+| `AI_REQUEST_TIMEOUT_SECONDS` | 否 | AI 連線、等待 HTTP 回應標頭與串流每次讀取的閒置逾時秒數，預設 `60`；不限制持續有資料時的總生成時間。 |
 
 建議 AI endpoint 一律使用 HTTPS。對非本機位址使用純 HTTP 時，啟動過程會發出安全警告，因為 API key 與聊天內容可能在傳輸時暴露。
 

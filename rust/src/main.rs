@@ -51,6 +51,11 @@ async fn main() -> Result<()> {
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: vec![ping()],
+            // Mentions are handled as AI prompts by the event handler, not prefix commands.
+            prefix_options: poise::PrefixFrameworkOptions {
+                mention_as_prefix: false,
+                ..Default::default()
+            },
             event_handler: |framework, event| Box::pin(handler::event_handler(framework, event)),
             ..Default::default()
         })
