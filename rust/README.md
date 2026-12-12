@@ -1,17 +1,20 @@
 # Discord AI 角色扮演 Bot（Rust）
 
-使用 [serenity](https://crates.io/crates/serenity) 與 [poise](https://crates.io/crates/poise) 製作的 Discord bot。使用者明確標注 bot 後，bot 會依照角色設定與近期頻道訊息，以角色身分回應。
+使用 [serenity](https://crates.io/crates/serenity) 與 [poise](https://crates.io/crates/poise) 製作的 Discord bot。使用者明確標注 bot，或使用 Discord 原生回覆功能回覆 bot 的訊息後，bot 會依照角色設定與近期頻道訊息，以角色身分回應。
 
 這個目錄是獨立的 Rust 專案，不需要執行或修改上層目錄的 Python bot。
 
 ## 功能
 
-- 只有真正的 Discord `@bot` 標注會觸發，不會因為訊息只包含 bot 名字就回應。
-- 忽略自己與其他 bot 的訊息，避免標注迴圈。
+- 真正的 Discord `@bot` 標注會觸發，不會因為訊息只包含 bot 名字就回應。
+- 使用 Discord 原生回覆功能回覆 bot 的訊息也會觸發，不必另外標注；回覆其他使用者的訊息不會觸發。
+- 忽略自己與其他 bot 的訊息，避免回覆迴圈。
 - 讀取觸發訊息之前的近期聊天記錄，附上顯示名稱以區分說話者。
-- 呼叫 OpenAI 相容的 Chat Completions API（`POST /chat/completions`）。
-- AI 處理期間顯示「正在輸入…」。
-- 保留 Markdown；超過 2,000 個 Unicode 字元時安全拆成多則訊息。
+- 以串流模式呼叫 OpenAI 相容的 Chat Completions API（`POST /chat/completions`），逐段接收文字。
+- AI 處理期間顯示「正在輸入…」，收到第一段文字後立即送出回覆。
+- 後續文字透過 Discord 編輯訊息 API 更新，最多每秒編輯一次，避免逐 token 請求觸發速率限制；完成時會強制同步最終內容。
+- AI 回覆會先經過 OpenCC 相容的 `s2twp` 轉換，將簡體中文轉為台灣繁體字與用語，再送出或編輯。
+- 保留 Markdown；串流文字超過 2,000 個 Unicode 字元時安全拆成多則訊息，並繼續編輯最新一則。
 - 第一則回覆會引用觸發訊息，且 AI 輸出不能產生實際的使用者、角色或 `@everyone` 標注。
 - 提供 `/ping` 檢查 slash command 是否正常。
 
@@ -75,7 +78,13 @@ nix shell nixpkgs#cargo nixpkgs#rustc --command cargo run
 @你的bot 今天要不要一起去看電影？
 ```
 
-只有標注而沒有其他文字時，bot 也會以角色身分主動回應。全域 slash command 可能需要一段時間才會出現。
+之後可以直接在 bot 的訊息上使用 Discord 內建的「回覆」功能繼續對話，不必再標注 bot。只有標注而沒有其他文字時，bot 也會以角色身分主動回應。全域 slash command 可能需要一段時間才會出現。
+
+## 中文輸出轉換
+
+AI 回覆會在 Discord 長訊息拆分前固定使用 OpenCC `s2twp` 配置轉換，例如「汉字、软件、信息」會轉成「漢字、軟體、資訊」。傳給 AI 的角色設定與聊天記錄不受影響。
+
+實作使用 [`zhhz`](https://crates.io/crates/zhhz) 純 Rust 相容實作與內嵌 OpenCC 詞典，不需要另外安裝 OpenCC C++ library 或設定外部詞典路徑。
 
 ## 隱私與費用
 
@@ -88,7 +97,7 @@ nix shell nixpkgs#cargo nixpkgs#rustc --command cargo run
 ```bash
 cargo fmt --check
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
 輸入日誌等級可以用 `RUST_LOG` 調整，例如 `RUST_LOG=info`。日誌不應包含 token、API key 或完整聊天內容。

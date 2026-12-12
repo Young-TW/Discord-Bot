@@ -1,4 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
+use async_stream::try_stream;
+use futures_util::Stream;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +64,10 @@ impl AiClient {
         })
     }
 
-    pub async fn generate_reply(&self, history: Vec<ChatMessage>) -> Result<String> {
+    pub async fn stream_reply(
+        &self,
+        history: Vec<ChatMessage>,
+    ) -> Result<impl Stream<Item = Result<String>>> {
         let mut messages = Vec::with_capacity(history.len() + 1);
         messages.push(ChatMessage {
             role: Role::System,
@@ -73,6 +78,7 @@ impl AiClient {
         let request = ChatCompletionRequest {
             model: &self.model,
             messages: &messages,
+            stream: true,
         };
 
         let response = self
@@ -89,19 +95,55 @@ impl AiClient {
             bail!("AI API returned HTTP {status}");
         }
 
-        let completion = response
-            .json::<ChatCompletionResponse>()
-            .await
-            .context("failed to decode AI API response")?;
+        Ok(try_stream! {
+            let mut response = response;
+            let mut decoder = SseDecoder::default();
+            let mut received_content = String::new();
+            let mut done = false;
+            let mut eof = false;
 
-        completion
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|choice| choice.message.content)
-            .map(|content| content.trim().to_owned())
-            .filter(|content| !content.is_empty())
-            .ok_or_else(|| anyhow!("AI API returned no text content"))
+            while !done && !eof {
+                let events = match response
+                    .chunk()
+                    .await
+                    .context("failed to read AI API response stream")?
+                {
+                    Some(chunk) => decoder.push_chunk(&chunk)?,
+                    None => {
+                        eof = true;
+                        decoder.finish()?
+                    }
+                };
+
+                for event in events {
+                    if event.trim() == "[DONE]" {
+                        done = true;
+                        break;
+                    }
+
+                    let completion = serde_json::from_str::<ChatCompletionChunk>(&event)
+                        .context("failed to decode AI API stream event")?;
+                    if completion.error.is_some() {
+                        Err(anyhow!("AI API returned an error in its response stream"))?;
+                    }
+
+                    for choice in completion.choices {
+                        if let Some(delta) = choice
+                            .delta
+                            .content
+                            .filter(|content| !content.is_empty())
+                        {
+                            received_content.push_str(&delta);
+                            yield delta;
+                        }
+                    }
+                }
+            }
+
+            if received_content.trim().is_empty() {
+                Err(anyhow!("AI API returned no text content"))?;
+            }
+        })
     }
 
     fn system_prompt(&self) -> String {
@@ -123,21 +165,87 @@ impl AiClient {
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
+    stream: bool,
 }
 
 #[derive(Debug, Deserialize)]
-struct ChatCompletionResponse {
-    choices: Vec<Choice>,
+struct ChatCompletionChunk {
+    #[serde(default)]
+    choices: Vec<StreamingChoice>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Choice {
-    message: ResponseMessage,
+struct StreamingChoice {
+    delta: ResponseMessage,
 }
 
 #[derive(Debug, Deserialize)]
 struct ResponseMessage {
     content: Option<String>,
+}
+
+/// Incrementally decodes server-sent events without assuming that an HTTP chunk
+/// ends at a line, event, or UTF-8 character boundary.
+#[derive(Default)]
+struct SseDecoder {
+    buffer: Vec<u8>,
+    data_lines: Vec<String>,
+}
+
+impl SseDecoder {
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<String>> {
+        self.buffer.extend_from_slice(chunk);
+        let mut events = Vec::new();
+
+        while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let line = self.buffer.drain(..=newline).collect::<Vec<_>>();
+            self.push_line(&line, &mut events)?;
+        }
+
+        Ok(events)
+    }
+
+    fn finish(&mut self) -> Result<Vec<String>> {
+        let mut events = Vec::new();
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            self.push_line(&line, &mut events)?;
+        }
+        self.dispatch_event(&mut events);
+        Ok(events)
+    }
+
+    fn push_line(&mut self, line: &[u8], events: &mut Vec<String>) -> Result<()> {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let line = std::str::from_utf8(line).context("AI API returned non-UTF-8 SSE data")?;
+
+        if line.is_empty() {
+            self.dispatch_event(events);
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+
+        let (field, mut value) = line.split_once(':').unwrap_or((line, ""));
+        if field == "data" {
+            if let Some(without_space) = value.strip_prefix(' ') {
+                value = without_space;
+            }
+            self.data_lines.push(value.to_owned());
+        }
+
+        Ok(())
+    }
+
+    fn dispatch_event(&mut self, events: &mut Vec<String>) {
+        if !self.data_lines.is_empty() {
+            events.push(self.data_lines.join("\n"));
+            self.data_lines.clear();
+        }
+    }
 }
 
 fn validate_endpoint_security(endpoint: &Url) -> Result<()> {
@@ -192,22 +300,69 @@ mod tests {
     }
 
     #[test]
-    fn response_accepts_regular_chat_completion_content() {
-        let response: ChatCompletionResponse = serde_json::from_str(
-            r#"{"choices":[{"message":{"role":"assistant","content":"你好"}}]}"#,
-        )
-        .unwrap();
-
-        assert_eq!(response.choices[0].message.content.as_deref(), Some("你好"));
+    fn request_explicitly_enables_streaming() {
+        let request = ChatCompletionRequest {
+            model: "test-model",
+            messages: &[],
+            stream: true,
+        };
+        let json = serde_json::to_value(request).unwrap();
+        assert_eq!(json["stream"], true);
     }
 
     #[test]
-    fn response_accepts_null_content() {
-        let response: ChatCompletionResponse = serde_json::from_str(
-            r#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#,
+    fn stream_chunk_accepts_text_and_null_content() {
+        let chunk: ChatCompletionChunk = serde_json::from_str(
+            r#"{"choices":[{"delta":{"role":"assistant","content":"你好"}}]}"#,
         )
         .unwrap();
+        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("你好"));
 
-        assert_eq!(response.choices[0].message.content, None);
+        let chunk: ChatCompletionChunk =
+            serde_json::from_str(r#"{"choices":[{"delta":{"role":"assistant","content":null}}]}"#)
+                .unwrap();
+        assert_eq!(chunk.choices[0].delta.content, None);
+    }
+
+    #[test]
+    fn stream_chunk_accepts_usage_events_and_api_errors() {
+        let usage: ChatCompletionChunk =
+            serde_json::from_str(r#"{"choices":[],"usage":{"total_tokens":3}}"#).unwrap();
+        assert!(usage.choices.is_empty());
+
+        let error: ChatCompletionChunk =
+            serde_json::from_str(r#"{"error":{"message":"generation failed"}}"#).unwrap();
+        assert!(error.error.is_some());
+    }
+
+    #[test]
+    fn sse_decoder_handles_split_lines_and_utf8_character_boundaries() {
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"你🦀好\"}}]}\r\n\r\n";
+        let split_at = payload.find('🦀').unwrap() + 1;
+        let bytes = payload.as_bytes();
+        let mut decoder = SseDecoder::default();
+
+        assert!(decoder.push_chunk(&bytes[..split_at]).unwrap().is_empty());
+        let events = decoder.push_chunk(&bytes[split_at..]).unwrap();
+        assert_eq!(
+            events,
+            ["{\"choices\":[{\"delta\":{\"content\":\"你🦀好\"}}]}"]
+        );
+    }
+
+    #[test]
+    fn sse_decoder_joins_multiline_data_and_ignores_comments() {
+        let mut decoder = SseDecoder::default();
+        let events = decoder
+            .push_chunk(b": keepalive\n\ndata: {\"choices\":\ndata: []}\n\n")
+            .unwrap();
+        assert_eq!(events, ["{\"choices\":\n[]}"]);
+    }
+
+    #[test]
+    fn sse_finish_flushes_an_unterminated_event() {
+        let mut decoder = SseDecoder::default();
+        assert!(decoder.push_chunk(b"data: [DONE]").unwrap().is_empty());
+        assert_eq!(decoder.finish().unwrap(), ["[DONE]"]);
     }
 }

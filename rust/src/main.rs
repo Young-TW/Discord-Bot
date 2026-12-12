@@ -1,12 +1,13 @@
 mod ai;
 mod config;
 mod handler;
+mod output;
 
 use anyhow::{Context, Result};
 use poise::serenity_prelude as serenity;
 use tracing_subscriber::EnvFilter;
 
-use crate::{ai::AiClient, config::Config};
+use crate::{ai::AiClient, config::Config, output::OutputConverter};
 
 type Error = anyhow::Error;
 type PoiseContext<'a> = poise::Context<'a, Data, Error>;
@@ -14,6 +15,7 @@ type PoiseContext<'a> = poise::Context<'a, Data, Error>;
 pub struct Data {
     ai: AiClient,
     context_message_count: u8,
+    output_converter: OutputConverter,
 }
 
 #[poise::command(slash_command)]
@@ -40,6 +42,7 @@ async fn main() -> Result<()> {
     let data = Data {
         ai: AiClient::new(config.ai)?,
         context_message_count: config.context_message_count,
+        output_converter: OutputConverter::default(),
     };
 
     let framework = poise::Framework::builder()

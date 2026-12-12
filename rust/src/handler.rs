@@ -1,14 +1,18 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{Context as _, Result};
+use futures_util::{pin_mut, TryStreamExt};
 use poise::serenity_prelude as serenity;
 use serenity::{
-    http::Typing, Context, CreateAllowedMentions, CreateMessage, FullEvent, GetMessages, Message,
-    UserId,
+    http::Typing, Context, CreateAllowedMentions, CreateMessage, EditMessage, FullEvent,
+    GetMessages, Message, UserId,
 };
 
 use crate::{ai::ChatMessage, Data, Error};
 
 const DISCORD_MESSAGE_LIMIT: usize = 2_000;
-const EMPTY_MENTION_PROMPT: &str = "（你剛才被標注，但訊息沒有其他文字。請以角色身分自然地回應。）";
+const DISCORD_STREAM_EDIT_INTERVAL: Duration = Duration::from_secs(1);
+const EMPTY_MESSAGE_PROMPT: &str = "（你剛才被標注，或對方使用 Discord 回覆功能回應你，但訊息沒有其他文字。請以角色身分自然地回應。）";
 const AI_ERROR_REPLY: &str = "抱歉，我現在有點恍神，沒辦法好好回應……請稍後再試一次。";
 
 pub async fn event_handler(
@@ -20,19 +24,26 @@ pub async fn event_handler(
 
     if let FullEvent::Message { new_message } = event {
         let bot_id = ctx.cache.current_user().id;
-        if new_message.author.bot
-            || !new_message.mentions_user_id(bot_id)
-            || !contains_bot_mention(&new_message.content, bot_id)
-        {
+        let explicitly_mentioned = new_message.mentions_user_id(bot_id)
+            && contains_bot_mention(&new_message.content, bot_id);
+        let replied_to_bot = is_reply_to_bot(
+            new_message
+                .referenced_message
+                .as_deref()
+                .map(|referenced| referenced.author.id),
+            bot_id,
+        );
+
+        if !should_respond(new_message.author.bot, explicitly_mentioned, replied_to_bot) {
             return Ok(());
         }
 
-        if let Err(error) = respond_to_mention(ctx, data, new_message, bot_id).await {
+        if let Err(error) = respond_to_message(ctx, data, new_message, bot_id).await {
             tracing::error!(
                 error = ?error,
                 channel_id = new_message.channel_id.get(),
                 message_id = new_message.id.get(),
-                "failed to respond to mention"
+                "failed to respond to message"
             );
 
             if let Err(send_error) = send_reply(ctx, new_message, AI_ERROR_REPLY).await {
@@ -44,14 +55,14 @@ pub async fn event_handler(
     Ok(())
 }
 
-async fn respond_to_mention(
+async fn respond_to_message(
     ctx: &Context,
     data: &Data,
     message: &Message,
     bot_id: UserId,
 ) -> Result<()> {
-    // Keep renewing Discord's typing indicator until this guard is dropped.
-    let _typing = Typing::start(ctx.http.clone(), message.channel_id);
+    // Keep renewing Discord's typing indicator until the first text is sent.
+    let mut typing = Some(Typing::start(ctx.http.clone(), message.channel_id));
 
     let mut history = match load_history(ctx, data, message, bot_id).await {
         Ok(history) => history,
@@ -67,15 +78,120 @@ async fn respond_to_mention(
 
     let prompt = strip_bot_mention(&message.content, bot_id);
     let prompt = if prompt.is_empty() {
-        EMPTY_MENTION_PROMPT
+        EMPTY_MESSAGE_PROMPT
     } else {
         prompt.as_str()
     };
     history.push(ChatMessage::user(author_name(message), prompt));
 
-    let reply = data.ai.generate_reply(history).await?;
-    send_reply(ctx, message, &reply).await?;
+    let deltas = data.ai.stream_reply(history).await?;
+    pin_mut!(deltas);
+
+    let mut raw_reply = String::new();
+    let mut streaming_reply: Option<StreamingReply<'_>> = None;
+
+    while let Some(delta) = deltas.as_mut().try_next().await? {
+        raw_reply.push_str(&delta);
+        let reply = data.output_converter.to_taiwan_traditional(&raw_reply)?;
+        if reply.trim().is_empty() {
+            continue;
+        }
+
+        if let Some(streaming_reply) = streaming_reply.as_mut() {
+            streaming_reply.update(&reply).await?;
+        } else {
+            let mut new_reply = StreamingReply::new(ctx, message);
+            new_reply.update(&reply).await?;
+            streaming_reply = Some(new_reply);
+            typing.take();
+        }
+    }
+
+    if let Some(streaming_reply) = streaming_reply.as_mut() {
+        let reply = data.output_converter.to_taiwan_traditional(&raw_reply)?;
+        streaming_reply.finish(&reply).await?;
+    }
+
     Ok(())
+}
+
+struct StreamingReply<'a> {
+    ctx: &'a Context,
+    source: &'a Message,
+    messages: Vec<Message>,
+    last_update: Option<Instant>,
+}
+
+impl<'a> StreamingReply<'a> {
+    fn new(ctx: &'a Context, source: &'a Message) -> Self {
+        Self {
+            ctx,
+            source,
+            messages: Vec::new(),
+            last_update: None,
+        }
+    }
+
+    async fn update(&mut self, content: &str) -> serenity::Result<()> {
+        self.sync(content, false).await
+    }
+
+    async fn finish(&mut self, content: &str) -> serenity::Result<()> {
+        self.sync(content, true).await
+    }
+
+    async fn sync(&mut self, content: &str, force: bool) -> serenity::Result<()> {
+        let chunks = split_message(content.trim(), DISCORD_MESSAGE_LIMIT);
+        let changed = self.messages.len() != chunks.len()
+            || self
+                .messages
+                .iter()
+                .zip(&chunks)
+                .any(|(message, chunk)| message.content != *chunk);
+
+        if !changed {
+            return Ok(());
+        }
+        if !force
+            && self
+                .last_update
+                .is_some_and(|last_update| last_update.elapsed() < DISCORD_STREAM_EDIT_INTERVAL)
+        {
+            return Ok(());
+        }
+
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            if let Some(message) = self.messages.get_mut(index) {
+                if message.content != chunk {
+                    message
+                        .edit(
+                            &self.ctx.http,
+                            EditMessage::new()
+                                .content(chunk)
+                                .allowed_mentions(no_allowed_mentions()),
+                        )
+                        .await?;
+                }
+                continue;
+            }
+
+            let mut builder = CreateMessage::new()
+                .content(chunk)
+                .allowed_mentions(no_allowed_mentions());
+            if index == 0 {
+                builder = builder.reference_message(self.source);
+            }
+            let message = self
+                .source
+                .channel_id
+                .send_message(&self.ctx.http, builder)
+                .await?;
+            self.messages.push(message);
+        }
+
+        self.last_update = Some(Instant::now());
+        Ok(())
+    }
 }
 
 async fn load_history(
@@ -121,13 +237,9 @@ async fn send_reply(ctx: &Context, message: &Message, content: &str) -> serenity
         .into_iter()
         .enumerate()
     {
-        let mut builder = CreateMessage::new().content(chunk).allowed_mentions(
-            CreateAllowedMentions::new()
-                .everyone(false)
-                .all_users(false)
-                .all_roles(false)
-                .replied_user(false),
-        );
+        let mut builder = CreateMessage::new()
+            .content(chunk)
+            .allowed_mentions(no_allowed_mentions());
 
         if index == 0 {
             builder = builder.reference_message(message);
@@ -137,6 +249,14 @@ async fn send_reply(ctx: &Context, message: &Message, content: &str) -> serenity
     }
 
     Ok(())
+}
+
+fn no_allowed_mentions() -> CreateAllowedMentions {
+    CreateAllowedMentions::new()
+        .everyone(false)
+        .all_users(false)
+        .all_roles(false)
+        .replied_user(false)
 }
 
 fn author_name(message: &Message) -> &str {
@@ -151,6 +271,14 @@ fn author_name(message: &Message) -> &str {
 fn nonempty(content: &str) -> Option<&str> {
     let content = content.trim();
     (!content.is_empty()).then_some(content)
+}
+
+fn should_respond(author_is_bot: bool, explicitly_mentioned: bool, replied_to_bot: bool) -> bool {
+    !author_is_bot && (explicitly_mentioned || replied_to_bot)
+}
+
+fn is_reply_to_bot(referenced_author_id: Option<UserId>, bot_id: UserId) -> bool {
+    referenced_author_id == Some(bot_id)
 }
 
 fn contains_bot_mention(content: &str, bot_id: UserId) -> bool {
@@ -194,6 +322,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn responds_to_mentions_and_replies_to_bot_but_not_other_messages() {
+        assert!(should_respond(false, true, false));
+        assert!(should_respond(false, false, true));
+        assert!(should_respond(false, true, true));
+        assert!(!should_respond(false, false, false));
+        assert!(!should_respond(true, true, true));
+    }
+
+    #[test]
+    fn recognizes_only_replies_to_the_current_bot() {
+        let bot_id = UserId::new(42);
+        assert!(is_reply_to_bot(Some(bot_id), bot_id));
+        assert!(!is_reply_to_bot(Some(UserId::new(7)), bot_id));
+        assert!(!is_reply_to_bot(None, bot_id));
+    }
+
+    #[test]
     fn detects_only_explicit_bot_mention_tags() {
         let bot_id = UserId::new(42);
         assert!(contains_bot_mention("<@42> 你好", bot_id));
@@ -224,6 +369,20 @@ mod tests {
         let chunks = split_message(content, 3);
         assert_eq!(chunks, ["你好🦀", "世界再", "見"]);
         assert_eq!(chunks.concat(), content);
+        assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 3));
+    }
+
+    #[test]
+    fn converted_replies_still_split_at_character_boundaries() {
+        let converter = crate::output::OutputConverter::default();
+        let converted = converter
+            .to_taiwan_traditional("汉字🦀软件信息再见")
+            .unwrap();
+        assert_eq!(converted, "漢字🦀軟體資訊再見");
+
+        let chunks = split_message(&converted, 3);
+        assert_eq!(chunks, ["漢字🦀", "軟體資", "訊再見"]);
+        assert_eq!(chunks.concat(), converted);
         assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 3));
     }
 
