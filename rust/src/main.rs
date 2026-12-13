@@ -19,8 +19,13 @@ use crate::{
 };
 
 type Error = anyhow::Error;
-type Data = Bot;
 type PoiseContext<'a> = poise::Context<'a, Data, Error>;
+
+struct Data {
+    bot: Bot,
+    bot_owner_id: u64,
+    dm_allow_all_users: bool,
+}
 
 #[poise::command(slash_command)]
 async fn ping(ctx: PoiseContext<'_>) -> Result<(), Error> {
@@ -44,17 +49,21 @@ async fn main() -> Result<()> {
 
     let discord = DiscordConfig::load()?;
     let config = Config::load()?;
-    let data = Bot::new(
-        AiClient::new(config.ai)?,
-        BotConfig {
-            bot_owner_ids: std::collections::HashSet::from([UserId::new(
-                "discord",
-                discord.bot_owner_id.to_string(),
-            )]),
-            context_message_count: config.context_message_count,
-            context_message_timeout: config.context_message_timeout,
-        },
-    );
+    let data = Data {
+        bot: Bot::new(
+            AiClient::new(config.ai)?,
+            BotConfig {
+                bot_owner_ids: std::collections::HashSet::from([UserId::new(
+                    "discord",
+                    discord.bot_owner_id.to_string(),
+                )]),
+                context_message_count: config.context_message_count,
+                context_message_timeout: config.context_message_timeout,
+            },
+        ),
+        bot_owner_id: discord.bot_owner_id,
+        dm_allow_all_users: discord.dm_allow_all_users,
+    };
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
@@ -72,8 +81,9 @@ async fn main() -> Result<()> {
                 poise::builtins::register_globally(ctx, &framework.options().commands).await?;
                 tracing::info!(
                     bot = %ready.user.name,
-                    context_messages = data.context_message_count(),
-                    context_message_timeout_seconds = data.context_message_timeout().as_secs(),
+                    context_messages = data.bot.context_message_count(),
+                    context_message_timeout_seconds = data.bot.context_message_timeout().as_secs(),
+                    dm_allow_all_users = data.dm_allow_all_users,
                     "Discord roleplay bot is ready"
                 );
                 Ok(data)

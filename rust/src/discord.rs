@@ -22,6 +22,8 @@ const DISCORD_PLATFORM: &str = "discord";
 const DISCORD_MESSAGE_LIMIT: usize = 2_000;
 const DISCORD_STREAM_EDIT_INTERVAL: Duration = Duration::from_secs(1);
 const EMPTY_MESSAGE_PROMPT: &str = "（你剛才被標注，或對方使用 Discord 回覆功能回應你，但訊息沒有其他文字。請以角色身分自然地回應。）";
+const EMPTY_DM_PROMPT: &str =
+    "（使用者透過 Discord 私訊聯絡你，但訊息沒有其他文字。請以角色身分自然地回應。）";
 
 pub async fn event_handler(
     framework: poise::FrameworkContext<'_, Data, Error>,
@@ -31,6 +33,7 @@ pub async fn event_handler(
 
     if let FullEvent::Message { new_message } = event {
         let bot_id = ctx.cache.current_user().id;
+        let is_dm = new_message.guild_id.is_none();
         let explicitly_mentioned = new_message.mentions_user_id(bot_id)
             && contains_bot_mention(&new_message.content, bot_id);
         let replied_to_bot = is_reply_to_bot(
@@ -40,22 +43,35 @@ pub async fn event_handler(
                 .map(|referenced| referenced.author.id),
             bot_id,
         );
+        let author = platform_user(new_message);
 
-        if !should_respond(new_message.author.bot, explicitly_mentioned, replied_to_bot) {
+        if !should_respond(
+            new_message.author.bot,
+            is_dm,
+            new_message.author.id.get() == framework.user_data.bot_owner_id,
+            framework.user_data.dm_allow_all_users,
+            explicitly_mentioned,
+            replied_to_bot,
+        ) {
             return Ok(());
         }
 
         let context = DiscordConversation::new(ctx, new_message, bot_id);
         let message = IncomingMessage::new(
-            platform_user(new_message),
+            author,
             strip_bot_mention(&new_message.content, bot_id),
             new_message.channel_id.to_string(),
             new_message.id.to_string(),
         )
-        .with_empty_prompt(EMPTY_MESSAGE_PROMPT);
+        .with_empty_prompt(if is_dm {
+            EMPTY_DM_PROMPT
+        } else {
+            EMPTY_MESSAGE_PROMPT
+        });
 
         framework
             .user_data
+            .bot
             .respond_to_message(&context, message)
             .await;
     }
@@ -290,8 +306,23 @@ fn nonempty(content: &str) -> Option<&str> {
     (!content.is_empty()).then_some(content)
 }
 
-fn should_respond(author_is_bot: bool, explicitly_mentioned: bool, replied_to_bot: bool) -> bool {
-    !author_is_bot && (explicitly_mentioned || replied_to_bot)
+fn should_respond(
+    author_is_bot: bool,
+    is_dm: bool,
+    author_is_owner: bool,
+    dm_allow_all_users: bool,
+    explicitly_mentioned: bool,
+    replied_to_bot: bool,
+) -> bool {
+    if author_is_bot {
+        return false;
+    }
+
+    if is_dm {
+        return author_is_owner || dm_allow_all_users;
+    }
+
+    explicitly_mentioned || replied_to_bot
 }
 
 fn is_reply_to_bot(referenced_author_id: Option<UserId>, bot_id: UserId) -> bool {
@@ -327,12 +358,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn responds_to_mentions_and_replies_to_bot_but_not_other_messages() {
-        assert!(should_respond(false, true, false));
-        assert!(should_respond(false, false, true));
-        assert!(should_respond(false, true, true));
-        assert!(!should_respond(false, false, false));
-        assert!(!should_respond(true, true, true));
+    fn responds_to_guild_mentions_and_replies_to_bot_but_not_other_messages() {
+        assert!(should_respond(false, false, false, false, true, false));
+        assert!(should_respond(false, false, false, false, false, true));
+        assert!(should_respond(false, false, true, false, true, true));
+        assert!(!should_respond(false, false, false, false, false, false));
+        assert!(!should_respond(false, false, true, true, false, false));
+        assert!(!should_respond(true, false, true, true, true, true));
+    }
+
+    #[test]
+    fn direct_messages_default_to_the_owner_without_requiring_a_mention_or_reply() {
+        assert!(should_respond(false, true, true, false, false, false));
+        assert!(!should_respond(false, true, false, false, false, false));
+    }
+
+    #[test]
+    fn direct_messages_reject_unauthorized_users_even_when_they_mention_or_reply_to_the_bot() {
+        assert!(!should_respond(false, true, false, false, true, false));
+        assert!(!should_respond(false, true, false, false, false, true));
+        assert!(!should_respond(false, true, false, false, true, true));
+    }
+
+    #[test]
+    fn direct_messages_can_allow_all_human_users_but_never_bots() {
+        assert!(should_respond(false, true, false, true, false, false));
+        assert!(!should_respond(true, true, true, true, false, false));
+        assert!(!should_respond(true, true, false, true, true, true));
     }
 
     #[test]

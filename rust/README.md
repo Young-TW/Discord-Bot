@@ -13,7 +13,7 @@
 | `src/platform.rs` | 平台無關的使用者身分、觸發訊息、歷史訊息，以及 `ConversationContext`、`StreamingReply`、typing guard 介面。 |
 | `src/bot.rs` | 非主人 filter、歷史與記憶載入、AI 串流、工具執行回合、輸出轉換及記憶更新順序；不引用 Poise 或 Serenity。 |
 | `src/tools.rs` | 原生 tool calling 的工具描述、參數驗證與本機執行；目前提供台灣時間與日期。 |
-| `src/discord.rs` | Discord 原生標注與回覆觸發、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
+| `src/discord.rs` | Discord 原生標注與回覆觸發、私訊授權、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
 | `src/main.rs` | 選擇並啟動 adapter；目前註冊 Discord `/ping` 並啟動 Discord gateway。 |
 | `src/config.rs` | 共用的 AI／persona／history 設定，以及獨立載入的 `DiscordConfig`。其他 adapter 不需要提供 `DISCORD_TOKEN`。 |
 
@@ -34,6 +34,7 @@
 
 - 真正的 Discord `@bot` 標注會觸發，不會因為訊息只包含 bot 名字就回應。
 - 使用 Discord 原生回覆功能回覆 bot 的訊息也會觸發，不必另外標注；回覆其他使用者的訊息不會觸發。
+- 私訊不需要標注或回覆即可觸發。預設只允許 bot 主人，設定 `DM_ALLOW_ALL_USERS=true` 可開放所有真人使用者；未授權的私訊會直接忽略，即使內容標注或回覆 bot 也不會觸發。
 - 忽略自己與其他 bot 的訊息，避免回覆迴圈。
 - 讀取觸發訊息之前的近期聊天記錄，附上顯示名稱以區分說話者；訊息數量與時間限制同時生效，超過任一限制就不放入上下文。
 - 為每位使用者維護獨立 Markdown 長期筆記，回覆時自然參考其個性、長期興趣與偏好。
@@ -79,7 +80,8 @@ cp .env.example .env
 | 變數 | 必填 | 說明 |
 | --- | --- | --- |
 | `DISCORD_TOKEN` | 是 | Discord bot token。 |
-| `BOT_OWNER_DISCORD_ID` | 是 | Bot 主人的 Discord user ID。主人不需要名稱比對，且所有訊息都略過非主人 filter。 |
+| `BOT_OWNER_DISCORD_ID` | 是 | Bot 主人的 Discord user ID。主人不需要名稱比對，所有訊息都略過非主人 filter，且預設是唯一可以直接私訊 bot 的使用者。 |
+| `DM_ALLOW_ALL_USERS` | 否 | 是否允許所有真人使用者私訊 bot，預設 `false`，即只允許主人。設為 `true` 開放所有人；未授權的私訊會直接忽略。 |
 | `OPENAI_API_KEY` | 是 | AI 服務的 API key，使用 Bearer authentication。 |
 | `OPENAI_BASE_URL` | 否 | API base URL，預設 `https://api.openai.com/v1`。不要包含 `/chat/completions`。 |
 | `OPENAI_MODEL` | 是 | 供應商提供的模型 ID。 |
@@ -91,6 +93,12 @@ cp .env.example .env
 建議 AI endpoint 一律使用 HTTPS。對非本機位址使用純 HTTP 時，啟動過程會發出安全警告，因為 API key 與聊天內容可能在傳輸時暴露。
 
 `persona.md` 與 `persona.txt` 都可作為角色提示詞，前者支援 Markdown 格式且優先順序較高；`.txt` 保留作為 fallback。若同時存在兩個檔案，只會載入 `persona.md`。設定 `PERSONA_FILE` 則可明確指定其他路徑，此時不再自動選擇。角色設定只在啟動時載入，修改後需要重新啟動 bot。
+
+### 私訊
+
+獲得授權的真人使用者可以直接傳送私訊，不需要標注或回覆 bot。`DM_ALLOW_ALL_USERS` 未設定或為 `false` 時，只允許 `BOT_OWNER_DISCORD_ID` 對應的主人；設為 `true` 時開放所有真人使用者，但其他 bot 仍會被忽略。未授權的私訊不會收到回覆，也不會觸發 AI、歷史查詢或記憶存取，即使內容標注或回覆 bot 也一樣。
+
+私訊歷史沿用 `CONTEXT_MESSAGE_COUNT` 與 `CONTEXT_MESSAGE_TIMEOUT_SECONDS`，數量、時間截止與 `0` 停用記錄的行為都和頻道相同。開放所有人後，非主人的私訊仍會先經過下述非主人 filter；進入簡短回應模式時，仍不載入歷史或長期筆記。
 
 ### 非主人的簡短回應模式
 
@@ -143,7 +151,7 @@ nix shell nixpkgs#cargo nixpkgs#rustc --command cargo run
 @你的bot 今天要不要一起去看電影？
 ```
 
-之後可以直接在 bot 的訊息上使用 Discord 內建的「回覆」功能繼續對話，不必再標注 bot。只有標注而沒有其他文字時，bot 也會以角色身分主動回應。全域 slash command 可能需要一段時間才會出現。
+之後可以直接在 bot 的訊息上使用 Discord 內建的「回覆」功能繼續對話，不必再標注 bot。只有標注而沒有其他文字時，bot 也會以角色身分主動回應。獲得授權的使用者也可直接私訊 bot，不需要標注或回覆。全域 slash command 可能需要一段時間才會出現。
 
 ## 中文輸出轉換
 
@@ -153,7 +161,7 @@ AI 回覆會在 Discord 長訊息拆分前固定使用 OpenCC `s2twp` 配置轉�
 
 ## 隱私與費用
 
-觸發時，角色設定、觸發訊息、觸發者的現有筆記，以及設定數量與時限內可讀取的近期頻道文字會傳給所設定的 AI 服務。非主人的當前訊息也會單獨傳給 filter；簡短回應模式只傳角色設定與當前訊息，不傳聊天記錄或筆記。回覆後的筆記整理也會傳送正常流程中的對話資料。請只在伺服器成員知悉並同意的環境啟用，並留意 AI 供應商的資料政策與 API 費用。
+觸發時，角色設定、觸發訊息、觸發者的現有筆記，以及設定數量與時限內可讀取的近期頻道或私訊文字會傳給所設定的 AI 服務。非主人的當前訊息也會單獨傳給 filter；簡短回應模式只傳角色設定與當前訊息，不傳聊天記錄或筆記。回覆後的筆記整理也會傳送正常流程中的對話資料。未授權的私訊會在進入這些流程之前被忽略。請只在伺服器成員知悉並同意的環境啟用，開放公開私訊前也應告知使用者，並留意 AI 供應商的資料政策與 API 費用。
 
 Bot 會把整理後的長期使用者資料持續保存在本機 `memory/user/*.md`，但不會儲存完整對話記錄。Unix 系統會將筆記目錄權限設為 `0700`、筆記檔設為 `0600`。筆記整理資料會附 Discord user ID，以區分顯示名稱相同的使用者。請妥善保護這些檔案，不要提交到版本控制或公開分享；刪除檔案即不會在後續回覆中載入該份記憶。
 

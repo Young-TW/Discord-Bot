@@ -13,6 +13,7 @@ pub struct Config {
 pub struct DiscordConfig {
     pub token: String,
     pub bot_owner_id: u64,
+    pub dm_allow_all_users: bool,
 }
 
 pub struct AiConfig {
@@ -32,9 +33,11 @@ impl DiscordConfig {
         if bot_owner_id == 0 {
             bail!("BOT_OWNER_DISCORD_ID must be greater than 0");
         }
+        let dm_allow_all_users = parse_env("DM_ALLOW_ALL_USERS", false)?;
         Ok(Self {
             token,
             bot_owner_id,
+            dm_allow_all_users,
         })
     }
 }
@@ -126,7 +129,15 @@ where
     T: std::str::FromStr,
     T::Err: std::error::Error + Send + Sync + 'static,
 {
-    match env::var(name) {
+    parse_env_value(name, env::var(name), default)
+}
+
+fn parse_env_value<T>(name: &str, value: Result<String, env::VarError>, default: T) -> Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    match value {
         Ok(value) => value
             .parse()
             .with_context(|| format!("invalid value for {name}")),
@@ -147,5 +158,22 @@ mod tests {
             "Markdown must win when both formats are available"
         );
         assert_eq!(preferred_persona_path(false), PathBuf::from("persona.txt"));
+    }
+
+    #[test]
+    fn direct_messages_default_to_owner_only_and_support_explicit_access_values() {
+        assert!(
+            !parse_env_value("DM_ALLOW_ALL_USERS", Err(env::VarError::NotPresent), false).unwrap()
+        );
+        assert!(parse_env_value("DM_ALLOW_ALL_USERS", Ok("true".to_owned()), false).unwrap());
+        assert!(!parse_env_value("DM_ALLOW_ALL_USERS", Ok("false".to_owned()), false).unwrap());
+    }
+
+    #[test]
+    fn invalid_direct_message_access_values_are_rejected() {
+        let error = parse_env_value::<bool>("DM_ALLOW_ALL_USERS", Ok("everyone".to_owned()), false)
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "invalid value for DM_ALLOW_ALL_USERS");
     }
 }
