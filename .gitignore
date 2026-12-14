@@ -1,8 +1,8 @@
-*.json
-test/
 .idea/
 .vscode/
-.venv/
 .env
 persona.md
+/target/
+*.log
+/memory/
 

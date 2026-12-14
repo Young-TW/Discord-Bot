@@ -1,0 +1,4 @@
+setting.json
+test/
+.venv/
+__pycache__/
