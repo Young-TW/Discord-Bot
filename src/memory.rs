@@ -24,6 +24,7 @@ pub const MAX_USER_MEMORY_CHARS: usize = 8_000;
 pub struct UserMemoryEntry {
     pub user_id: UserId,
     pub file_name: String,
+    pub memory: String,
 }
 
 pub struct UserMemoryStore {
@@ -163,12 +164,13 @@ impl UserMemoryStore {
             let Ok(stored) = tokio::fs::read_to_string(&path).await else {
                 continue;
             };
-            let Ok((user_id, _)) = parse_stored_memory(&stored) else {
+            let Ok((user_id, memory)) = parse_stored_memory(&stored) else {
                 continue;
             };
             memories.push(UserMemoryEntry {
                 user_id,
                 file_name: entry.file_name().to_string_lossy().into_owned(),
+                memory: memory.to_owned(),
             });
         }
 
@@ -719,8 +721,10 @@ mod tests {
         assert_eq!(memories.len(), 2);
         assert_eq!(memories[0].user_id, test_user(42));
         assert_eq!(memories[0].file_name, "old_name.md");
+        assert_eq!(memories[0].memory, "- 使用者四十二\n");
         assert_eq!(memories[1].user_id, test_user(7));
         assert_eq!(memories[1].file_name, "other.md");
+        assert_eq!(memories[1].memory, "- 使用者七\n");
 
         // The immutable ID finds and deletes the file even after a username change.
         assert!(store.delete(&test_user(42), "new_name").await.unwrap());

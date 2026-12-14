@@ -52,7 +52,7 @@
 - 保留 Markdown；串流文字超過 2,000 個 Unicode 字元時安全拆成多則訊息，並繼續編輯最新一則。
 - 第一則回覆會引用觸發訊息，且 AI 輸出不能產生實際的使用者、角色或 `@everyone` 標注。
 - 提供 `/ping` 檢查 slash command 是否正常。
-- 主人可用 `/persona`、`/memory` 管理角色設定與使用者記憶；角色設定變更立即生效，讀取結果以私密附件回傳。
+- 主人可用 `/persona`、`/memory` 管理角色設定與使用者記憶；角色設定變更立即生效，管理結果以私密回覆呈現。
 
 目前只傳送文字與純文字聊天記錄給 AI，不處理圖片、附件或語音；網頁工具只接受 HTML 與純文字，不會下載圖片、PDF 或執行 JavaScript。
 
@@ -118,7 +118,7 @@ cp .env.example .env
 | `/persona set content:<完整 Markdown>` | 建立或完整取代角色設定，原子寫入實際選用的 `PERSONA_FILE` 路徑，並立即套用至後續 AI 請求，不必重啟。 |
 | `/persona delete` | 刪除角色設定檔並清除生效中的 persona；後續對話不使用自訂角色設定，重啟時也允許空白 persona。 |
 | `/memory list` | 以私密附件列出記憶的平台、使用者 ID 與檔名。 |
-| `/memory read user:<使用者>` | 以 Markdown 附件讀取指定 Discord 使用者的記憶，不包含內部帳號標頭。 |
+| `/memory read [user:<使用者>]` | 以純文字讀取指定 Discord 使用者的記憶；省略 `user` 時讀取全部記憶，不包含內部帳號標頭。超過 2,000 字元會安全拆成多則私密訊息。 |
 | `/memory set user:<使用者> content:<完整 Markdown>` | 建立或完整取代指定使用者的記憶；內容不得為空白，最多 8,000 個 Unicode 字元（仍受 Discord 指令輸入上限限制）。 |
 | `/memory delete user:<使用者>` | 刪除指定使用者的整份記憶；找不到時回報原本就沒有記憶。 |
 

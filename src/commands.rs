@@ -1,7 +1,14 @@
 use anyhow::bail;
 use poise::{serenity_prelude as serenity, CreateReply};
 
-use crate::{memory::MAX_USER_MEMORY_CHARS, platform::UserId, PoiseContext};
+use crate::{
+    memory::{UserMemoryEntry, MAX_USER_MEMORY_CHARS},
+    output::split_message,
+    platform::UserId,
+    PoiseContext,
+};
+
+const DISCORD_MESSAGE_LIMIT: usize = 2_000;
 
 /// 讀取、建立、更新或刪除角色設定（僅限主人）
 #[poise::command(
@@ -96,14 +103,20 @@ async fn memory_list(ctx: PoiseContext<'_>) -> Result<(), crate::Error> {
     Ok(())
 }
 
-/// 以 Markdown 附件讀取指定使用者的記憶
+/// 以純文字讀取記憶；未指定使用者時讀取全部
 #[poise::command(slash_command, rename = "read")]
 async fn memory_read(
     ctx: PoiseContext<'_>,
-    #[description = "要讀取記憶的 Discord 使用者"] user: serenity::User,
+    #[description = "要讀取記憶的 Discord 使用者；省略代表全部"] user: Option<serenity::User>,
 ) -> Result<(), crate::Error> {
-    let user_id = discord_user_id(&user);
     let store = ctx.data().bot.user_memory();
+    let Some(user) = user else {
+        let memories = store.list().await?;
+        private_text(&ctx, all_memories_text(&memories)).await?;
+        return Ok(());
+    };
+
+    let user_id = discord_user_id(&user);
     let memory = {
         let _guard = store.lock(&user_id).await;
         store.load(&user_id, &user.name).await?
@@ -114,13 +127,9 @@ async fn memory_read(
         return Ok(());
     }
 
-    ctx.send(
-        private_reply(format!("Discord 使用者 {} 的記憶：", user.id)).attachment(
-            serenity::CreateAttachment::bytes(
-                memory.into_bytes(),
-                format!("memory-{}.md", user.id.get()),
-            ),
-        ),
+    private_text(
+        &ctx,
+        format!("Discord 使用者 {} 的記憶：\n\n{}", user.id, memory.trim()),
     )
     .await?;
     Ok(())
@@ -181,11 +190,40 @@ fn validate_memory(memory: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
+fn all_memories_text(memories: &[UserMemoryEntry]) -> String {
+    let count = memories
+        .iter()
+        .filter(|entry| !entry.memory.trim().is_empty())
+        .count();
+    if count == 0 {
+        return "目前沒有任何使用者記憶。".to_owned();
+    }
+
+    let mut output = format!("共有 {count} 份使用者記憶：");
+    for entry in memories
+        .iter()
+        .filter(|entry| !entry.memory.trim().is_empty())
+    {
+        output.push_str(&format!(
+            "\n\n平台：{}\n使用者 ID：{}\n檔案：{}\n{}",
+            single_line(entry.user_id.platform()),
+            single_line(entry.user_id.as_str()),
+            single_line(&entry.file_name),
+            entry.memory.trim()
+        ));
+    }
+    output
+}
+
 async fn private_text(
     ctx: &PoiseContext<'_>,
     content: impl Into<String>,
 ) -> Result<(), serenity::Error> {
-    ctx.send(private_reply(content)).await.map(|_| ())
+    let content = content.into();
+    for chunk in split_message(&content, DISCORD_MESSAGE_LIMIT) {
+        ctx.send(private_reply(chunk)).await?;
+    }
+    Ok(())
 }
 
 fn private_reply(content: impl Into<String>) -> CreateReply {
@@ -215,6 +253,53 @@ mod tests {
             assert!(command.owners_only);
             assert!(command.subcommand_required);
         }
+    }
+
+    #[test]
+    fn memory_read_user_parameter_is_optional() {
+        let command = memory();
+        let read = command
+            .subcommands
+            .iter()
+            .find(|subcommand| subcommand.name == "read")
+            .unwrap();
+        assert_eq!(read.parameters.len(), 1);
+        assert!(!read.parameters[0].required);
+    }
+
+    #[test]
+    fn memory_read_all_formats_every_nonempty_memory_as_text() {
+        let memories = vec![
+            UserMemoryEntry {
+                user_id: UserId::new("discord", "42"),
+                file_name: "alice.md".to_owned(),
+                memory: "- 喜歡貓\n".to_owned(),
+            },
+            UserMemoryEntry {
+                user_id: UserId::new("discord", "7"),
+                file_name: "bob.md".to_owned(),
+                memory: format!("- 偏好：{}\n", "長".repeat(DISCORD_MESSAGE_LIMIT)),
+            },
+            UserMemoryEntry {
+                user_id: UserId::new("discord", "9"),
+                file_name: "empty.md".to_owned(),
+                memory: "  \n".to_owned(),
+            },
+        ];
+
+        let output = all_memories_text(&memories);
+        assert!(output.starts_with("共有 2 份使用者記憶："));
+        assert!(output.contains("使用者 ID：42\n檔案：alice.md\n- 喜歡貓"));
+        assert!(output.contains("使用者 ID：7\n檔案：bob.md"));
+        assert!(!output.contains("empty.md"));
+        assert_eq!(all_memories_text(&[]), "目前沒有任何使用者記憶。");
+
+        let chunks = split_message(&output, DISCORD_MESSAGE_LIMIT);
+        assert!(chunks.len() > 1);
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.chars().count() <= DISCORD_MESSAGE_LIMIT));
+        assert_eq!(chunks.concat(), output);
     }
 
     #[test]
