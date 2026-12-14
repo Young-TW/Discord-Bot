@@ -1,9 +1,11 @@
 mod ai;
 mod bot;
+mod commands;
 mod config;
 mod discord;
 mod memory;
 mod output;
+mod persona;
 mod platform;
 mod tools;
 mod web;
@@ -16,6 +18,7 @@ use crate::{
     ai::AiClient,
     bot::{Bot, BotConfig},
     config::{Config, DiscordConfig},
+    persona::PersonaStore,
     platform::UserId,
 };
 
@@ -24,6 +27,7 @@ type PoiseContext<'a> = poise::Context<'a, Data, Error>;
 
 struct Data {
     bot: Bot,
+    persona: PersonaStore,
     bot_owner_id: u64,
     dm_allow_all_users: bool,
 }
@@ -50,9 +54,10 @@ async fn main() -> Result<()> {
 
     let discord = DiscordConfig::load()?;
     let config = Config::load()?;
+    let persona = PersonaStore::new(config.persona_path.clone(), config.ai.persona.clone());
     let data = Data {
         bot: Bot::new(
-            AiClient::new(config.ai)?,
+            AiClient::with_shared_persona(config.ai, persona.shared_contents())?,
             BotConfig {
                 bot_owner_ids: std::collections::HashSet::from([UserId::new(
                     "discord",
@@ -62,13 +67,17 @@ async fn main() -> Result<()> {
                 context_message_timeout: config.context_message_timeout,
             },
         )?,
+        persona,
         bot_owner_id: discord.bot_owner_id,
         dm_allow_all_users: discord.dm_allow_all_users,
     };
 
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
-            commands: vec![ping()],
+            commands: vec![ping(), commands::persona(), commands::memory()],
+            owners: std::collections::HashSet::from([serenity::UserId::new(discord.bot_owner_id)]),
+            // BOT_OWNER_DISCORD_ID is the only authorization source for management commands.
+            initialize_owners: false,
             // Mentions are handled as AI prompts by the event handler, not prefix commands.
             prefix_options: poise::PrefixFrameworkOptions {
                 mention_as_prefix: false,

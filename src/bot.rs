@@ -52,6 +52,10 @@ impl Bot {
         self.config.context_message_timeout
     }
 
+    pub fn user_memory(&self) -> &UserMemoryStore {
+        &self.user_memory
+    }
+
     /// Handles one activated message, including one best-effort user-facing error fallback.
     pub async fn respond_to_message(
         &self,

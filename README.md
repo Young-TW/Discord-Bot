@@ -12,10 +12,12 @@
 | --- | --- |
 | `src/platform.rs` | 平台無關的使用者身分、觸發訊息、歷史訊息，以及 `ConversationContext`、`StreamingReply`、typing guard 介面。 |
 | `src/bot.rs` | 非主人 filter、歷史與記憶載入、AI 串流、工具執行回合、輸出轉換及記憶更新順序；不引用 Poise 或 Serenity。 |
+| `src/commands.rs` | 主人專用的 persona 與使用者記憶 CRUD slash commands；所有結果皆為 ephemeral 回覆。 |
+| `src/persona.rs` | 保存有效 persona、原子寫入檔案，並將更新即時同步給後續 AI 請求。 |
 | `src/tools.rs` | 原生 tool calling 的工具描述、參數驗證與執行；提供台灣時間、日期與已知 URL 的網頁讀取。 |
 | `src/web.rs` | 安全下載 HTTP(S) 網頁、移除 HTML 雜訊、轉成純文字並限制實際送入模型的長度。 |
 | `src/discord.rs` | Discord 原生標注與回覆觸發、私訊授權、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
-| `src/main.rs` | 選擇並啟動 adapter；目前註冊 Discord `/ping` 並啟動 Discord gateway。 |
+| `src/main.rs` | 選擇並啟動 adapter；註冊 Discord slash commands、設定主人授權並啟動 Discord gateway。 |
 | `src/config.rs` | 共用的 AI／persona／history 設定，以及獨立載入的 `DiscordConfig`。其他 adapter 不需要提供 `DISCORD_TOKEN`。 |
 
 使用者身分是 `(platform, native_id)`，原生 ID 對核心而言是不能假設為數字的字串。因此 Matrix MXID、Signal ACI 等 ID 不必轉換成 Discord snowflake，也不會和其他平台碰巧相同的 ID 共用記憶。各 adapter 仍須使用平台提供的穩定 ID 判斷主人，不能改以 username、顯示名稱或自稱判斷。多平台共用核心時，可把所有主人身分放入 `BotConfig::bot_owner_ids`。
@@ -50,6 +52,7 @@
 - 保留 Markdown；串流文字超過 2,000 個 Unicode 字元時安全拆成多則訊息，並繼續編輯最新一則。
 - 第一則回覆會引用觸發訊息，且 AI 輸出不能產生實際的使用者、角色或 `@everyone` 標注。
 - 提供 `/ping` 檢查 slash command 是否正常。
+- 主人可用 `/persona`、`/memory` 管理角色設定與使用者記憶；角色設定變更立即生效，讀取結果以私密附件回傳。
 
 目前只傳送文字與純文字聊天記錄給 AI，不處理圖片、附件或語音；網頁工具只接受 HTML 與純文字，不會下載圖片、PDF 或執行 JavaScript。
 
@@ -91,7 +94,7 @@ cp .env.example .env
 | 變數 | 必填 | 說明 |
 | --- | --- | --- |
 | `DISCORD_TOKEN` | 是 | Discord bot token。 |
-| `BOT_OWNER_DISCORD_ID` | 是 | Bot 主人的 Discord user ID。主人不需要名稱比對，所有訊息都略過非主人 filter，且預設是唯一可以直接私訊 bot 的使用者。 |
+| `BOT_OWNER_DISCORD_ID` | 是 | Bot 主人的 Discord user ID。主人不需要名稱比對，所有訊息都略過非主人 filter，是管理指令的唯一授權來源，且預設是唯一可以直接私訊 bot 的使用者。 |
 | `DM_ALLOW_ALL_USERS` | 否 | 是否允許所有真人使用者私訊 bot，預設 `false`，即只允許主人。設為 `true` 開放所有人；未授權的私訊會直接忽略。 |
 | `OPENAI_API_KEY` | 是 | AI 服務的 API key，使用 Bearer authentication。 |
 | `OPENAI_BASE_URL` | 否 | API base URL，預設 `https://api.openai.com/v1`。不要包含 `/chat/completions`。 |
@@ -103,7 +106,23 @@ cp .env.example .env
 
 建議 AI endpoint 一律使用 HTTPS。對非本機位址使用純 HTTP 時，啟動過程會發出安全警告，因為 API key 與聊天內容可能在傳輸時暴露。
 
-`persona.md` 與 `persona.txt` 都可作為角色提示詞，前者支援 Markdown 格式且優先順序較高；`.txt` 保留作為 fallback。若同時存在兩個檔案，只會載入 `persona.md`。設定 `PERSONA_FILE` 則可明確指定其他路徑，此時不再自動選擇。角色設定只在啟動時載入，修改後需要重新啟動 bot。
+`persona.md` 與 `persona.txt` 都可作為角色提示詞，前者支援 Markdown 格式且優先順序較高；`.txt` 保留作為 fallback。若同時存在兩個檔案，只會載入 `persona.md`。設定 `PERSONA_FILE` 則可明確指定其他路徑，此時不再自動選擇。若檔案不存在或內容為空，bot 會以空白角色設定啟動，之後可用 `/persona set` 建立。
+
+### 主人管理指令
+
+下列指令只允許 `BOT_OWNER_DISCORD_ID` 對應的 Discord 帳號使用。授權完全依照 user ID，不採用 username、伺服器擁有者／管理員身分或 Discord application team 成員；`DM_ALLOW_ALL_USERS=true` 也不會開放管理權限。所有成功、失敗與內容讀取回覆均設為 ephemeral。
+
+| 指令 | 功能 |
+| --- | --- |
+| `/persona read` | 以 `persona.md` 附件讀取目前生效的角色設定。 |
+| `/persona set content:<完整 Markdown>` | 建立或完整取代角色設定，原子寫入實際選用的 `PERSONA_FILE` 路徑，並立即套用至後續 AI 請求，不必重啟。 |
+| `/persona delete` | 刪除角色設定檔並清除生效中的 persona；後續對話不使用自訂角色設定，重啟時也允許空白 persona。 |
+| `/memory list` | 以私密附件列出記憶的平台、使用者 ID 與檔名。 |
+| `/memory read user:<使用者>` | 以 Markdown 附件讀取指定 Discord 使用者的記憶，不包含內部帳號標頭。 |
+| `/memory set user:<使用者> content:<完整 Markdown>` | 建立或完整取代指定使用者的記憶；內容不得為空白，最多 8,000 個 Unicode 字元（仍受 Discord 指令輸入上限限制）。 |
+| `/memory delete user:<使用者>` | 刪除指定使用者的整份記憶；找不到時回報原本就沒有記憶。 |
+
+記憶指令以 Discord user ID 尋找檔案，並沿用一般對話的同一組 per-user 鎖，避免與自動記憶整理互相覆蓋。刪除後若該使用者繼續與 bot 對話，自動記憶整理仍可能根據後續對話重新建立記憶。
 
 ### 私訊
 

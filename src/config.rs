@@ -6,6 +6,7 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
 pub struct Config {
     pub ai: AiConfig,
+    pub persona_path: PathBuf,
     pub context_message_count: u8,
     pub context_message_timeout: Duration,
 }
@@ -60,14 +61,15 @@ impl Config {
             Err(env::VarError::NotPresent) => default_persona_path(),
             Err(error) => return Err(error).context("failed to read PERSONA_FILE"),
         };
-        let persona = fs::read_to_string(&persona_path)
-            .with_context(|| format!("failed to read persona file {}", persona_path.display()))?
-            .trim()
-            .to_owned();
-
-        if persona.is_empty() {
-            bail!("persona file {} must not be empty", persona_path.display());
-        }
+        let persona = match fs::read_to_string(&persona_path) {
+            Ok(persona) => persona.trim().to_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to read persona file {}", persona_path.display())
+                });
+            }
+        };
 
         let context_message_count = parse_env("CONTEXT_MESSAGE_COUNT", 20_u8)?;
         if context_message_count > 100 {
@@ -86,6 +88,7 @@ impl Config {
         }
 
         Ok(Self {
+            persona_path,
             ai: AiConfig {
                 api_key,
                 base_url,
@@ -100,11 +103,14 @@ impl Config {
 }
 
 fn default_persona_path() -> PathBuf {
-    preferred_persona_path(PathBuf::from("persona.md").is_file())
+    preferred_persona_path(
+        PathBuf::from("persona.md").is_file(),
+        PathBuf::from("persona.txt").is_file(),
+    )
 }
 
-fn preferred_persona_path(markdown_exists: bool) -> PathBuf {
-    if markdown_exists {
+fn preferred_persona_path(markdown_exists: bool, text_exists: bool) -> PathBuf {
+    if markdown_exists || !text_exists {
         PathBuf::from("persona.md")
     } else {
         PathBuf::from("persona.txt")
@@ -153,11 +159,19 @@ mod tests {
     #[test]
     fn prefers_markdown_persona_and_falls_back_to_text() {
         assert_eq!(
-            preferred_persona_path(true),
+            preferred_persona_path(true, true),
             PathBuf::from("persona.md"),
             "Markdown must win when both formats are available"
         );
-        assert_eq!(preferred_persona_path(false), PathBuf::from("persona.txt"));
+        assert_eq!(
+            preferred_persona_path(false, true),
+            PathBuf::from("persona.txt")
+        );
+        assert_eq!(
+            preferred_persona_path(false, false),
+            PathBuf::from("persona.md"),
+            "A deleted or first-time persona should be recreated as Markdown"
+        );
     }
 
     #[test]

@@ -18,6 +18,13 @@ static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
 const MAX_FILE_STEM_BYTES: usize = 160;
 const DISCORD_MEMORY_HEADER_PREFIX: &str = "<!-- discord-user-id: ";
 const MEMORY_HEADER_PREFIX: &str = "<!-- platform-user-id: ";
+pub const MAX_USER_MEMORY_CHARS: usize = 8_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct UserMemoryEntry {
+    pub user_id: UserId,
+    pub file_name: String,
+}
 
 pub struct UserMemoryStore {
     directory: PathBuf,
@@ -124,6 +131,74 @@ impl UserMemoryStore {
         }
 
         Ok(())
+    }
+
+    pub async fn list(&self) -> Result<Vec<UserMemoryEntry>> {
+        let _path_guard = self.path_lock.lock().await;
+        let mut directory_entries = match tokio::fs::read_dir(&self.directory).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to read user memory directory {}",
+                        self.directory.display()
+                    )
+                });
+            }
+        };
+
+        let mut memories = Vec::new();
+        while let Some(entry) = directory_entries.next_entry().await.with_context(|| {
+            format!(
+                "failed to read an entry in user memory directory {}",
+                self.directory.display()
+            )
+        })? {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+                continue;
+            }
+
+            let Ok(stored) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
+            let Ok((user_id, _)) = parse_stored_memory(&stored) else {
+                continue;
+            };
+            memories.push(UserMemoryEntry {
+                user_id,
+                file_name: entry.file_name().to_string_lossy().into_owned(),
+            });
+        }
+
+        memories.sort_by(|left, right| {
+            left.user_id
+                .platform()
+                .cmp(right.user_id.platform())
+                .then_with(|| left.user_id.as_str().cmp(right.user_id.as_str()))
+                .then_with(|| left.file_name.cmp(&right.file_name))
+        });
+        Ok(memories)
+    }
+
+    pub async fn delete(&self, user_id: &UserId, username: &str) -> Result<bool> {
+        let _path_guard = self.path_lock.lock().await;
+        let expected_path = self.path(username);
+        let existing_path = match read_memory_file(&expected_path).await? {
+            MemoryFile::Present { owner, .. } if owner == *user_id => Some(expected_path),
+            MemoryFile::Present { .. } | MemoryFile::Missing => {
+                self.find_by_user_id(user_id).await?.map(|(path, _)| path)
+            }
+        };
+
+        let Some(path) = existing_path else {
+            return Ok(false);
+        };
+        tokio::fs::remove_file(&path)
+            .await
+            .with_context(|| format!("failed to delete user memory {}", path.display()))?;
+        Ok(true)
     }
 
     async fn find_by_user_id(&self, user_id: &UserId) -> Result<Option<(PathBuf, String)>> {
@@ -623,6 +698,60 @@ mod tests {
             "malformed memory\n"
         );
         assert!(directory.join("shared-matrix-_alice_one-2.md").exists());
+
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn owner_commands_can_list_and_delete_memory_without_affecting_other_users() {
+        let directory = test_directory();
+        let store = UserMemoryStore::new(&directory);
+        store
+            .save(&test_user(42), "old_name", "- 使用者四十二")
+            .await
+            .unwrap();
+        store
+            .save(&test_user(7), "other", "- 使用者七")
+            .await
+            .unwrap();
+
+        let memories = store.list().await.unwrap();
+        assert_eq!(memories.len(), 2);
+        assert_eq!(memories[0].user_id, test_user(42));
+        assert_eq!(memories[0].file_name, "old_name.md");
+        assert_eq!(memories[1].user_id, test_user(7));
+        assert_eq!(memories[1].file_name, "other.md");
+
+        // The immutable ID finds and deletes the file even after a username change.
+        assert!(store.delete(&test_user(42), "new_name").await.unwrap());
+        assert!(!store.delete(&test_user(42), "new_name").await.unwrap());
+        assert!(!directory.join("old_name.md").exists());
+        assert_eq!(
+            store.load(&test_user(7), "other").await.unwrap(),
+            "- 使用者七\n"
+        );
+
+        let memories = store.list().await.unwrap();
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].user_id, test_user(7));
+
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_cannot_remove_another_accounts_username_file() {
+        let directory = test_directory();
+        let store = UserMemoryStore::new(&directory);
+        store
+            .save(&test_user(42), "shared", "- 使用者四十二")
+            .await
+            .unwrap();
+
+        assert!(!store.delete(&test_user(7), "shared").await.unwrap());
+        assert_eq!(
+            store.load(&test_user(42), "shared").await.unwrap(),
+            "- 使用者四十二\n"
+        );
 
         tokio::fs::remove_dir_all(directory).await.unwrap();
     }
