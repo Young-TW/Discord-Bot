@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::OffsetDateTime;
 
+use crate::web::WebBrowser;
+
 pub const GET_CURRENT_TIME: &str = "get_current_time";
 pub const GET_CURRENT_DATE: &str = "get_current_date";
+pub const BROWSE_WEBPAGE: &str = "browse_webpage";
 const TIME_ZONE: &str = "Asia/Taipei";
 const UTC_OFFSET: &str = "+08:00";
 
@@ -46,12 +49,19 @@ pub struct FunctionCall {
     pub arguments: String,
 }
 
-#[derive(Default)]
-pub struct ToolRegistry;
+pub struct ToolRegistry {
+    browser: WebBrowser,
+}
 
 impl ToolRegistry {
-    pub fn definitions(&self) -> [ToolDefinition; 2] {
-        [
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            browser: WebBrowser::new()?,
+        })
+    }
+
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![
             no_argument_tool(
                 GET_CURRENT_TIME,
                 "Get the current time in Taiwan. Use this instead of guessing when asked about the current time. Returns 24-hour HH:mm:ss in Asia/Taipei (GMT+8).",
@@ -60,23 +70,59 @@ impl ToolRegistry {
                 GET_CURRENT_DATE,
                 "Get the current calendar date in Taiwan. Use this instead of guessing when asked about today's date or day of the week. Returns YYYY-MM-DD and weekday in Asia/Taipei (GMT+8).",
             ),
+            ToolDefinition {
+                kind: "function",
+                function: FunctionDefinition {
+                    name: BROWSE_WEBPAGE,
+                    description: "Open an exact known HTTP(S) URL, not a search engine. Returns cleaned main page text, truncated to a fixed length limit. Use only when you need to read that page.",
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "url": {
+                                "type": "string",
+                                "description": "Exact webpage URL to open"
+                            }
+                        },
+                        "required": ["url"],
+                        "additionalProperties": false
+                    }),
+                },
+            },
         ]
     }
 
-    pub fn execute(&self, call: &ToolCall) -> Result<String> {
+    pub async fn execute(&self, call: &ToolCall) -> Result<String> {
         if call.kind != "function" {
             bail!("unsupported tool call type: {}", call.kind);
         }
-        ensure_no_arguments(&call.function.arguments)?;
 
         let now = OffsetDateTime::now_utc().to_offset(taiwan_offset());
         let result = match call.function.name.as_str() {
-            GET_CURRENT_TIME => current_time(now),
-            GET_CURRENT_DATE => current_date(now),
+            GET_CURRENT_TIME => {
+                ensure_no_arguments(&call.function.arguments)?;
+                current_time(now)
+            }
+            GET_CURRENT_DATE => {
+                ensure_no_arguments(&call.function.arguments)?;
+                current_date(now)
+            }
+            BROWSE_WEBPAGE => {
+                let arguments: BrowseWebpageArguments =
+                    serde_json::from_str(&call.function.arguments)
+                        .context("browse_webpage arguments must be valid")?;
+                let page = self.browser.browse(&arguments.url).await?;
+                serde_json::to_value(page).context("failed to encode webpage result")?
+            }
             name => bail!("unknown tool: {name}"),
         };
         serde_json::to_string(&result).context("failed to encode tool result")
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowseWebpageArguments {
+    url: String,
 }
 
 fn no_argument_tool(name: &'static str, description: &'static str) -> ToolDefinition {
@@ -165,10 +211,10 @@ mod tests {
     }
 
     #[test]
-    fn tools_have_no_parameters_and_explicit_empty_schemas() {
-        let definitions = ToolRegistry.definitions();
-        assert_eq!(definitions.len(), 2);
-        for definition in definitions {
+    fn tools_have_explicit_schemas_and_browser_requires_only_a_url() {
+        let definitions = ToolRegistry::new().unwrap().definitions();
+        assert_eq!(definitions.len(), 3);
+        for definition in &definitions {
             assert_eq!(definition.kind, "function");
             assert_eq!(definition.function.parameters["type"], "object");
             assert_eq!(
@@ -176,17 +222,25 @@ mod tests {
                 false
             );
         }
+
+        let browser = definitions
+            .iter()
+            .find(|definition| definition.function.name == BROWSE_WEBPAGE)
+            .unwrap();
+        assert_eq!(browser.function.parameters["required"], json!(["url"]));
+        assert!(browser.function.parameters["properties"]["url"].is_object());
+        assert!(browser.function.parameters["properties"]["timezone"].is_null());
     }
 
-    #[test]
-    fn only_function_calls_with_empty_object_arguments_are_accepted() {
-        let registry = ToolRegistry;
+    #[tokio::test]
+    async fn time_tools_only_accept_function_calls_with_empty_object_arguments() {
+        let registry = ToolRegistry::new().unwrap();
         let valid = ToolCall::function(
             "call-1".to_owned(),
             GET_CURRENT_TIME.to_owned(),
             "{}".to_owned(),
         );
-        assert!(registry.execute(&valid).is_ok());
+        assert!(registry.execute(&valid).await.is_ok());
 
         for arguments in ["", "null", "{\"timezone\":\"UTC\"}", "not JSON"] {
             let call = ToolCall::function(
@@ -194,17 +248,54 @@ mod tests {
                 GET_CURRENT_TIME.to_owned(),
                 arguments.to_owned(),
             );
-            assert!(registry.execute(&call).is_err(), "accepted {arguments:?}");
+            assert!(
+                registry.execute(&call).await.is_err(),
+                "accepted {arguments:?}"
+            );
         }
+
+        let mut wrong_type = valid;
+        wrong_type.kind = "unsupported".to_owned();
+        assert!(registry.execute(&wrong_type).await.is_err());
     }
 
-    #[test]
-    fn unknown_tools_are_rejected() {
+    #[tokio::test]
+    async fn browser_rejects_invalid_arguments_before_fetching() {
+        let registry = ToolRegistry::new().unwrap();
+        for arguments in [
+            "",
+            "null",
+            "{}",
+            "{\"url\":42}",
+            "{\"url\":\"https://example.com\",\"query\":\"extra\"}",
+            "not JSON",
+        ] {
+            let call = ToolCall::function(
+                "call-browse".to_owned(),
+                BROWSE_WEBPAGE.to_owned(),
+                arguments.to_owned(),
+            );
+            assert!(
+                registry.execute(&call).await.is_err(),
+                "accepted {arguments:?}"
+            );
+        }
+
+        let non_web_url = ToolCall::function(
+            "call-browse".to_owned(),
+            BROWSE_WEBPAGE.to_owned(),
+            "{\"url\":\"file:///etc/passwd\"}".to_owned(),
+        );
+        assert!(registry.execute(&non_web_url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unknown_tools_are_rejected() {
         let call = ToolCall::function(
             "call-1".to_owned(),
             "delete_everything".to_owned(),
             "{}".to_owned(),
         );
-        assert!(ToolRegistry.execute(&call).is_err());
+        assert!(ToolRegistry::new().unwrap().execute(&call).await.is_err());
     }
 }

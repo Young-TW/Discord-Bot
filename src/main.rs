@@ -6,6 +6,7 @@ mod memory;
 mod output;
 mod platform;
 mod tools;
+mod web;
 
 use anyhow::{Context, Result};
 use poise::serenity_prelude as serenity;
@@ -60,7 +61,7 @@ async fn main() -> Result<()> {
                 context_message_count: config.context_message_count,
                 context_message_timeout: config.context_message_timeout,
             },
-        ),
+        )?,
         bot_owner_id: discord.bot_owner_id,
         dm_allow_all_users: discord.dm_allow_all_users,
     };

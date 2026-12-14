@@ -11,11 +11,12 @@ use crate::{
         ConversationContext, HistoryMessage, HistoryRequest, IncomingMessage, StreamingReply,
         UserId,
     },
-    tools::ToolRegistry,
+    tools::{ToolRegistry, BROWSE_WEBPAGE},
 };
 
 const AI_ERROR_REPLY: &str = "抱歉，我現在有點恍神，沒辦法好好回應……請稍後再試一次。";
 const MAX_TOOL_CALLS_PER_REPLY: usize = 4;
+const MAX_WEB_BROWSE_CALLS_PER_REPLY: usize = 2;
 
 pub struct BotConfig {
     pub bot_owner_ids: HashSet<UserId>,
@@ -33,14 +34,14 @@ pub struct Bot {
 }
 
 impl Bot {
-    pub fn new(ai: AiClient, config: BotConfig) -> Self {
-        Self {
+    pub fn new(ai: AiClient, config: BotConfig) -> Result<Self> {
+        Ok(Self {
             ai,
             config,
             output_converter: OutputConverter::default(),
             user_memory: UserMemoryStore::default(),
-            tools: ToolRegistry,
-        }
+            tools: ToolRegistry::new()?,
+        })
     }
 
     pub fn context_message_count(&self) -> u8 {
@@ -154,6 +155,7 @@ impl Bot {
         let mut raw_reply = String::new();
         let mut streaming_reply: Option<Box<dyn StreamingReply>> = None;
         let mut tool_call_count = 0;
+        let mut web_browse_call_count = 0;
 
         loop {
             let deltas = self
@@ -206,12 +208,28 @@ impl Bot {
 
             working_history.push(ChatMessage::assistant_tool_calls(tool_calls.clone()));
             for call in tool_calls {
+                if call.function.name == BROWSE_WEBPAGE {
+                    web_browse_call_count += 1;
+                    if web_browse_call_count > MAX_WEB_BROWSE_CALLS_PER_REPLY {
+                        tracing::warn!(
+                            conversation_id = %message.conversation_id,
+                            "AI exceeded the webpage browsing limit for one reply"
+                        );
+                        let result = serde_json::json!({
+                            "error": "webpage browsing limit reached for this reply"
+                        })
+                        .to_string();
+                        working_history.push(ChatMessage::tool_result(call.id, result));
+                        continue;
+                    }
+                }
+
                 tracing::info!(
                     tool = %call.function.name,
                     conversation_id = %message.conversation_id,
                     "executing AI tool"
                 );
-                let result = match self.tools.execute(&call) {
+                let result = match self.tools.execute(&call).await {
                     Ok(result) => result,
                     Err(error) => {
                         tracing::warn!(
@@ -508,7 +526,7 @@ mod tests {
                     .join("opencode")
                     .join(format!("bot-fallback-test-{}", std::process::id())),
             ),
-            tools: ToolRegistry,
+            tools: ToolRegistry::new().unwrap(),
         };
         let context = TestConversation::default();
         let message = IncomingMessage::new(
@@ -596,7 +614,7 @@ mod tests {
                     .join("opencode")
                     .join(format!("bot-tool-test-{}", std::process::id())),
             ),
-            tools: ToolRegistry,
+            tools: ToolRegistry::new().unwrap(),
         };
         let context = TestConversation::default();
         let message = IncomingMessage::new(

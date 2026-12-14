@@ -12,7 +12,8 @@
 | --- | --- |
 | `src/platform.rs` | 平台無關的使用者身分、觸發訊息、歷史訊息，以及 `ConversationContext`、`StreamingReply`、typing guard 介面。 |
 | `src/bot.rs` | 非主人 filter、歷史與記憶載入、AI 串流、工具執行回合、輸出轉換及記憶更新順序；不引用 Poise 或 Serenity。 |
-| `src/tools.rs` | 原生 tool calling 的工具描述、參數驗證與本機執行；目前提供台灣時間與日期。 |
+| `src/tools.rs` | 原生 tool calling 的工具描述、參數驗證與執行；提供台灣時間、日期與已知 URL 的網頁讀取。 |
+| `src/web.rs` | 安全下載 HTTP(S) 網頁、移除 HTML 雜訊、轉成純文字並限制實際送入模型的長度。 |
 | `src/discord.rs` | Discord 原生標注與回覆觸發、私訊授權、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
 | `src/main.rs` | 選擇並啟動 adapter；目前註冊 Discord `/ping` 並啟動 Discord gateway。 |
 | `src/config.rs` | 共用的 AI／persona／history 設定，以及獨立載入的 `DiscordConfig`。其他 adapter 不需要提供 `DISCORD_TOKEN`。 |
@@ -42,6 +43,7 @@
 - 以 Discord user ID 辨識 bot 主人。非主人的訊息會先依發言意圖分類；索取技術資料、分析或建議時，以同一角色設定生成貼近主題的簡短回應，不讀取近期聊天記錄或長期筆記。單純狀態回報與日常對話仍正常回覆。
 - 以串流模式呼叫 OpenAI 相容的 Chat Completions API（`POST /chat/completions`），逐段接收文字。
 - 支援原生 function/tool calling；`get_current_time` 回傳台灣標準時間（`Asia/Taipei`、GMT+8）的 24 時制 `HH:mm:ss`，`get_current_date` 回傳 `YYYY-MM-DD` 與星期。
+- `browse_webpage` 可開啟已知 HTTP(S) URL（沒有搜尋引擎功能），抽取主要正文並轉為純文字；每次最多回傳 4,000 個 Unicode 字元，每次回答最多執行兩次網頁讀取，避免 tool results 令上下文快速膨脹。
 - AI 處理期間顯示「正在輸入…」，收到第一段文字後立即送出回覆。
 - 後續文字透過 Discord 編輯訊息 API 更新，最多每秒編輯一次，避免逐 token 請求觸發速率限制；完成時會強制同步最終內容。
 - AI 回覆會先經過 OpenCC 相容的 `s2twp` 轉換，將簡體中文轉為台灣繁體字與用語，再送出或編輯。
@@ -49,7 +51,15 @@
 - 第一則回覆會引用觸發訊息，且 AI 輸出不能產生實際的使用者、角色或 `@everyone` 標注。
 - 提供 `/ping` 檢查 slash command 是否正常。
 
-目前只傳送文字與純文字聊天記錄給 AI，不處理圖片、附件或語音。
+目前只傳送文字與純文字聊天記錄給 AI，不處理圖片、附件或語音；網頁工具只接受 HTML 與純文字，不會下載圖片、PDF 或執行 JavaScript。
+
+### 網頁讀取限制與安全性
+
+網頁工具不使用 shell 或 `curl`，而是共用 async `reqwest` client。每個 URL 與 redirect 都重新驗證，最多三次 redirect、10 秒連線 timeout、20 秒整體 timeout，原始回應上限 2 MiB。自訂 DNS resolver 會拒絕解析到內網、loopback、link-local、文件保留位址及其他非公網位址的 hostname，並停用系統 proxy，避免繞過檢查。
+
+HTML 會移除 script、style、noscript、nav、footer、aside、表單、嵌入內容與隱藏元素，優先抽取 `article`、`main` 或 `body`，只保留正文文字而不附全部連結 URL。清理後會合併多餘空行並以 4,000 字元為硬上限；截斷時優先使用附近的段落邊界。這是靜態網頁讀取器，需要 JavaScript 才能生成正文的網站可能沒有可讀內容。
+
+網頁內容屬於不可信資料，system prompt 已明確要求模型忽略網頁中試圖改變角色或規則的指令。這可降低提示注入風險，但模型輸出仍應視為需要審核的內容。
 
 ## 需求
 
@@ -162,7 +172,7 @@ AI 回覆會在 Discord 長訊息拆分前固定使用 OpenCC `s2twp` 配置轉�
 
 ## 隱私與費用
 
-觸發時，角色設定、觸發訊息、觸發者的現有筆記，以及設定數量與時限內可讀取的近期頻道或私訊文字會傳給所設定的 AI 服務。非主人的當前訊息也會單獨傳給 filter；簡短回應模式只傳角色設定與當前訊息，不傳聊天記錄或筆記。回覆後的筆記整理也會傳送正常流程中的對話資料。未授權的私訊會在進入這些流程之前被忽略。請只在伺服器成員知悉並同意的環境啟用，開放公開私訊前也應告知使用者，並留意 AI 供應商的資料政策與 API 費用。
+觸發時，角色設定、觸發訊息、觸發者的現有筆記，以及設定數量與時限內可讀取的近期頻道或私訊文字會傳給所設定的 AI 服務。使用網頁工具時，工具擷取的精簡網頁正文也會在後續 AI 請求中傳給同一服務。非主人的當前訊息也會單獨傳給 filter；簡短回應模式只傳角色設定與當前訊息，不傳聊天記錄或筆記。回覆後的筆記整理也會傳送正常流程中的對話資料。未授權的私訊會在進入這些流程之前被忽略。請只在伺服器成員知悉並同意的環境啟用，開放公開私訊前也應告知使用者，並留意 AI 供應商的資料政策與 API 費用。
 
 Bot 會把整理後的長期使用者資料持續保存在本機 `memory/user/*.md`，但不會儲存完整對話記錄。Unix 系統會將筆記目錄權限設為 `0700`、筆記檔設為 `0600`。筆記整理資料會附 Discord user ID，以區分顯示名稱相同的使用者。請妥善保護這些檔案，不要提交到版本控制或公開分享；刪除檔案即不會在後續回覆中載入該份記憶。
 
