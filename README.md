@@ -16,7 +16,7 @@
 | `src/persona.rs` | 保存有效 persona、原子寫入檔案，並將更新即時同步給後續 AI 請求。 |
 | `src/tools.rs` | 原生 tool calling 的工具描述、參數驗證與執行；提供台灣時間、日期與已知 URL 的網頁讀取。 |
 | `src/web.rs` | 安全下載 HTTP(S) 網頁、移除 HTML 雜訊、轉成純文字並限制實際送入模型的長度。 |
-| `src/image.rs` | 驗證 Discord CDN URL，下載觸發訊息的圖片附件，並限制數量、大小、逾時與實際格式。 |
+| `src/image.rs` | 驗證 Discord CDN URL、下載圖片附件，以及 GIF 單影格轉換；限制數量、大小、像素與逾時。 |
 | `src/discord.rs` | Discord 原生標注與回覆觸發、私訊授權、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
 | `src/main.rs` | 選擇並啟動 adapter；註冊 Discord slash commands、設定主人授權並啟動 Discord gateway。 |
 | `src/config.rs` | 共用的 AI／persona／history 設定，以及獨立載入的 `DiscordConfig`。其他 adapter 不需要提供 `DISCORD_TOKEN`。 |
@@ -60,7 +60,8 @@
 
 ### 圖片讀取限制與安全性
 
-- 每次最多處理兩張圖片，每張原始資料上限 5 MiB；支援 JPEG、PNG、GIF 與 WebP，其他圖片格式會收到錯誤回覆。
+- 每次最多處理兩張圖片，送入模型前每張二進位圖片資料上限 5 MiB；支援 JPEG、PNG、GIF 與 WebP，其他圖片格式會收到錯誤回覆。
+- GIF 只解碼第一個影格，重繪到完整邏輯畫布並轉為 PNG，不解碼或傳送後續動畫影格。GIF 畫布最多 1,600 萬像素，轉換後 PNG 也必須在 5 MiB 以內。
 - 只下載 HTTPS `cdn.discordapp.com` 與 `media.discordapp.net` 的附件 URL，不接受 redirect 或憑證，停用 proxy，連線 timeout 為 10 秒、每次下載總 timeout 為 30 秒。
 - 若有 HTTP `Content-Length` 會先檢查，並限制串流下載的實際位元組數，再依檔案簽名辨識格式，不信任副檔名或 Discord 提供的 MIME type。
 - 圖片會在記憶體中轉成 base64 data URL，與觸發訊息文字一起送給設定的 OpenAI 相容服務。模型與供應商必須支援 Chat Completions 的 `image_url` 多模態輸入，否則圖片請求會失敗。

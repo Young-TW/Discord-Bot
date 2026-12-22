@@ -14,8 +14,10 @@ async-trait = "0.1"
 base64 = "0.22"
 dotenvy = "0.15"
 futures-util = "0.3"
+gif = "0.14.2"
 html2text = "0.15.3"
 poise = "0.7.1"
+png = "0.18.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 scraper = { version = "0.24", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
