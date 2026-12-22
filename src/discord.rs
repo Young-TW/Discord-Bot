@@ -26,7 +26,7 @@ const EMPTY_DM_PROMPT: &str =
     "（使用者透過 Discord 私訊聯絡你，但訊息沒有其他文字。請以角色身分自然地回應。）";
 const EMPTY_IMAGE_PROMPT: &str =
     "（使用者呼叫你並附上圖片，但沒有其他文字。請觀察實際提供的圖片，以角色身分自然地回應。）";
-const IMAGE_INPUT_ERROR_REPLY: &str = "抱歉，我沒辦法讀取你附上的圖片。目前支援 JPEG、PNG、GIF 與 WebP，每次最多兩張，每張上限 5 MiB。";
+const IMAGE_INPUT_ERROR_REPLY: &str = "抱歉，我沒辦法讀取你附上的圖片或 GIF 連結。目前附件支援 JPEG、PNG、GIF 與 WebP，也支援 KLIPY GIF 分享連結；每次最多兩張，每張上限 5 MiB。";
 
 pub async fn event_handler(
     framework: poise::FrameworkContext<'_, Data, Error>,
@@ -60,7 +60,12 @@ pub async fn event_handler(
         }
 
         let context = DiscordConversation::new(ctx, new_message, bot_id);
-        let images = match crate::image::download_attachments(&new_message.attachments).await {
+        let images = match crate::image::download_message_images(
+            &new_message.attachments,
+            &new_message.content,
+        )
+        .await
+        {
             Ok(images) => images,
             Err(error) => {
                 tracing::warn!(

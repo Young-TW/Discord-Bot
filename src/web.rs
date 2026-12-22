@@ -16,6 +16,8 @@ use scraper::{Html, Selector};
 use serde::Serialize;
 use tokio::net::lookup_host;
 
+pub const DISCORD_USER_AGENT: &str =
+    "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)";
 pub const MAX_PAGE_TEXT_CHARS: usize = 4_000;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
@@ -50,7 +52,7 @@ impl WebBrowser {
 
     fn with_address_policy(allow_private_addresses: bool) -> Result<Self> {
         let client = Client::builder()
-            .user_agent(concat!("DiscordRoleplayBot/", env!("CARGO_PKG_VERSION")))
+            .user_agent(DISCORD_USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
             // Redirects are followed manually so every destination can be validated.
             .redirect(Policy::none())

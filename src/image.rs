@@ -2,79 +2,77 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use poise::serenity_prelude::Attachment;
-use reqwest::{redirect::Policy, Client, Url};
+use reqwest::{
+    header::{ACCEPT, CONTENT_TYPE},
+    redirect::Policy,
+    Client, Response, Url,
+};
+use scraper::{Html, Selector};
 
-use crate::platform::IncomingImage;
+use crate::{platform::IncomingImage, web::DISCORD_USER_AGENT};
 
 const MAX_IMAGES_PER_MESSAGE: usize = 2;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_GIF_CANVAS_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_PREVIEW_PAGE_BYTES: usize = 1024 * 1024;
 const IMAGE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const IMAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Downloads only image-like Discord attachments. The returned bytes have been checked against
-/// the actual file signature rather than trusting attachment metadata. GIF input is reduced to
-/// one PNG frame on its logical canvas so animation frames are never sent to the model.
-pub async fn download_attachments(attachments: &[Attachment]) -> Result<Vec<IncomingImage>> {
+/// Downloads image-like Discord attachments and supported KLIPY share links. Returned bytes are
+/// checked against their actual file signatures. GIF input is reduced to one PNG frame on its
+/// logical canvas so animation frames are never sent to the model.
+pub async fn download_message_images(
+    attachments: &[Attachment],
+    content: &str,
+) -> Result<Vec<IncomingImage>> {
     let attachments = attachments
         .iter()
         .filter(|attachment| is_image_candidate(attachment))
         .collect::<Vec<_>>();
-    if attachments.is_empty() {
+    let klipy_pages = extract_klipy_page_urls(content);
+    let source_count = attachments.len() + klipy_pages.len();
+    if source_count == 0 {
         return Ok(Vec::new());
     }
-    if attachments.len() > MAX_IMAGES_PER_MESSAGE {
-        bail!("too many image attachments");
+    if source_count > MAX_IMAGES_PER_MESSAGE {
+        bail!("too many image sources");
     }
 
     let client = Client::builder()
+        .user_agent(DISCORD_USER_AGENT)
         .connect_timeout(IMAGE_CONNECT_TIMEOUT)
         .timeout(IMAGE_DOWNLOAD_TIMEOUT)
         .redirect(Policy::none())
         .no_proxy()
         .build()
-        .context("failed to build Discord image HTTP client")?;
+        .context("failed to build image HTTP client")?;
 
-    let mut images = Vec::with_capacity(attachments.len());
+    let mut images = Vec::with_capacity(source_count);
     for attachment in attachments {
         images.push(download_attachment(&client, attachment).await?);
+    }
+    for page_url in klipy_pages {
+        let media_url = resolve_klipy_preview(&client, page_url).await?;
+        images.push(download_image_url(&client, media_url).await?);
     }
     Ok(images)
 }
 
 async fn download_attachment(client: &Client, attachment: &Attachment) -> Result<IncomingImage> {
-    let url = Url::parse(&attachment.url).context("invalid Discord attachment URL")?;
-    validate_discord_url(&url)?;
+    let url = Url::parse(&attachment.url).context("invalid image attachment URL")?;
+    download_image_url(client, url).await
+}
 
-    // Discard reqwest's error details here: they may contain the signed attachment URL.
+async fn download_image_url(client: &Client, url: Url) -> Result<IncomingImage> {
+    validate_image_url(&url)?;
+
+    // Discard reqwest's error details here: they may contain a signed attachment URL.
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|_| anyhow!("Discord image download request failed"))?;
-    if !response.status().is_success() {
-        bail!("Discord image download returned HTTP {}", response.status());
-    }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_IMAGE_BYTES as u64)
-    {
-        bail!("Discord image exceeds the download limit");
-    }
-
-    let mut response = response;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| anyhow!("Discord image download failed while reading the response"))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-            bail!("Discord image exceeds the download limit");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-
+        .map_err(|_| anyhow!("image download request failed"))?;
+    let bytes = read_bounded_body(response, MAX_IMAGE_BYTES, "image").await?;
     let media_type = detect_image_media_type(&bytes)
         .ok_or_else(|| anyhow!("unsupported or invalid image attachment"))?;
     if media_type == "image/gif" {
@@ -89,6 +87,111 @@ async fn download_attachment(client: &Client, attachment: &Attachment) -> Result
         media_type: media_type.to_owned(),
         bytes,
     })
+}
+
+async fn resolve_klipy_preview(client: &Client, page_url: Url) -> Result<Url> {
+    let response = client
+        .get(page_url)
+        .header(ACCEPT, "text/html, application/xhtml+xml")
+        .send()
+        .await
+        .map_err(|_| anyhow!("KLIPY preview request failed"))?;
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .ok_or_else(|| anyhow!("KLIPY preview had no Content-Type header"))?
+        .to_str()
+        .context("KLIPY preview Content-Type was not valid text")?;
+    if !content_type
+        .split(';')
+        .next()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/html"))
+    {
+        bail!("KLIPY preview was not HTML");
+    }
+    let body = read_bounded_body(response, MAX_PREVIEW_PAGE_BYTES, "KLIPY preview").await?;
+    let body = String::from_utf8_lossy(&body);
+    extract_klipy_preview_url(&body)
+}
+
+fn extract_klipy_preview_url(html: &str) -> Result<Url> {
+    #[derive(Debug)]
+    struct PreviewImage {
+        url: String,
+        media_type: Option<String>,
+    }
+
+    let document = Html::parse_document(html);
+    let selector = Selector::parse("meta[property], meta[name]").expect("meta selector is valid");
+    let mut previews = Vec::new();
+    for element in document.select(&selector) {
+        let attributes = element.value();
+        let Some(key) = attributes
+            .attr("property")
+            .or_else(|| attributes.attr("name"))
+        else {
+            continue;
+        };
+        let Some(content) = attributes.attr("content").map(str::trim) else {
+            continue;
+        };
+        match key {
+            "og:image" | "twitter:image" => previews.push(PreviewImage {
+                url: content.to_owned(),
+                media_type: None,
+            }),
+            "og:image:secure_url" => {
+                if let Some(preview) = previews.last_mut() {
+                    preview.url = content.to_owned();
+                }
+            }
+            "og:image:type" | "twitter:image:type" => {
+                if let Some(preview) = previews.last_mut() {
+                    preview.media_type = Some(content.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let preview = previews
+        .iter()
+        .find(|preview| {
+            preview
+                .media_type
+                .as_deref()
+                .is_some_and(|media_type| media_type.eq_ignore_ascii_case("image/gif"))
+        })
+        .or_else(|| previews.first())
+        .ok_or_else(|| anyhow!("KLIPY page had no preview image"))?;
+    let url = Url::parse(&preview.url).context("KLIPY preview image URL was invalid")?;
+    validate_image_url(&url)?;
+    Ok(url)
+}
+
+async fn read_bounded_body(mut response: Response, limit: usize, kind: &str) -> Result<Vec<u8>> {
+    if !response.status().is_success() {
+        bail!("{kind} download returned HTTP {}", response.status());
+    }
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        bail!("{kind} exceeds the download limit");
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("{kind} download failed while reading the response"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            bail!("{kind} exceeds the download limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn first_gif_frame_as_png(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -172,20 +275,60 @@ fn rgba_buffer_len(width: usize, height: usize) -> Result<usize> {
         .ok_or_else(|| anyhow!("image buffer size overflow"))
 }
 
-fn validate_discord_url(url: &Url) -> Result<()> {
+fn extract_klipy_page_urls(content: &str) -> Vec<Url> {
+    let mut urls = Vec::new();
+    for token in content.split_whitespace().filter_map(|token| {
+        let token = token.trim_matches(|character| {
+            matches!(
+                character,
+                '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | ','
+            )
+        });
+        let url = Url::parse(token).ok()?;
+        if url.scheme() != "https"
+            || url.port_or_known_default() != Some(443)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || !matches!(url.host_str(), Some("klipy.com" | "www.klipy.com"))
+            || url
+                .path()
+                .strip_prefix("/gifs/")
+                .is_none_or(|slug| slug.is_empty())
+        {
+            return None;
+        }
+        Some(url)
+    }) {
+        if !urls.contains(&token) {
+            urls.push(token);
+        }
+    }
+    urls
+}
+
+fn validate_image_url(url: &Url) -> Result<()> {
     if url.scheme() != "https" || url.port_or_known_default() != Some(443) {
-        bail!("Discord image URL must use HTTPS on port 443");
+        bail!("image URL must use HTTPS on port 443");
     }
     if !url.username().is_empty() || url.password().is_some() {
-        bail!("Discord image URL must not contain credentials");
+        bail!("image URL must not contain credentials");
     }
-    if !matches!(
+    let valid_host = matches!(
         url.host_str(),
         Some("cdn.discordapp.com" | "media.discordapp.net")
-    ) {
-        bail!("Discord image URL has an unexpected host");
+    ) || url.host_str().is_some_and(is_klipy_media_host);
+    if !valid_host {
+        bail!("image URL has an unexpected host");
     }
     Ok(())
+}
+
+fn is_klipy_media_host(host: &str) -> bool {
+    host.strip_suffix(".klipy.com")
+        .and_then(|prefix| prefix.strip_prefix("static"))
+        .is_some_and(|suffix| {
+            suffix.is_empty() || suffix.chars().all(|character| character.is_ascii_digit())
+        })
 }
 
 fn is_image_candidate(attachment: &Attachment) -> bool {
@@ -295,14 +438,67 @@ mod tests {
     }
 
     #[test]
-    fn accepts_only_https_discord_image_hosts() {
+    fn klipy_share_links_are_extracted_and_deduplicated() {
+        let urls = extract_klipy_page_urls(
+            "<@42> <https://klipy.com/gifs/toast-57> https://klipy.com/gifs/toast-57 \
+             https://www.klipy.com/gifs/another-1?utm=discord \
+             https://klipy.com.evil.example/gifs/not-ours \
+             http://klipy.com/gifs/insecure https://klipy.com/view/not-a-gif",
+        );
+        assert_eq!(
+            urls.iter().map(Url::as_str).collect::<Vec<_>>(),
+            [
+                "https://klipy.com/gifs/toast-57",
+                "https://www.klipy.com/gifs/another-1?utm=discord"
+            ]
+        );
+    }
+
+    #[test]
+    fn klipy_metadata_prefers_the_gif_preview_over_webp() {
+        let html = r#"
+            <meta property="og:image" content="https://static2.klipy.com/ii/hash/preview.webp">
+            <meta property="og:image:type" content="image/webp">
+            <meta content="https://static2.klipy.com/ii/hash/animation.gif" property="og:image">
+            <meta content="image/gif" property="og:image:type">
+        "#;
+        let url = extract_klipy_preview_url(html).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://static2.klipy.com/ii/hash/animation.gif"
+        );
+    }
+
+    #[test]
+    fn klipy_metadata_cannot_redirect_downloads_to_an_arbitrary_host() {
+        let html = r#"<meta property="og:image" content="https://evil.example/tracker.gif">"#;
+        assert!(extract_klipy_preview_url(html).is_err());
+    }
+
+    #[test]
+    fn accepts_only_https_trusted_image_hosts() {
         for url in [
             "https://cdn.discordapp.com/attachments/1/2/image.png?ex=abc",
             "https://media.discordapp.net/attachments/1/2/image.png",
             "https://cdn.discordapp.com:443/attachments/1/2/image.png",
+            "https://static.klipy.com/ii/hash/image.gif",
+            "https://static2.klipy.com/ii/hash/image.gif",
         ] {
-            validate_discord_url(&Url::parse(url).unwrap()).unwrap();
+            validate_image_url(&Url::parse(url).unwrap()).unwrap();
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires access to the live KLIPY website"]
+    async fn live_klipy_share_link_becomes_one_png_frame() {
+        let images = download_message_images(&[], "https://klipy.com/gifs/toast-57")
+            .await
+            .unwrap();
+
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].media_type, "image/png");
+        assert_eq!(detect_image_media_type(&images[0].bytes), Some("image/png"));
+        assert!(images[0].bytes.len() <= MAX_IMAGE_BYTES);
     }
 
     #[test]
@@ -310,12 +506,13 @@ mod tests {
         for url in [
             "http://cdn.discordapp.com/attachments/1/2/image.png",
             "https://cdn.discordapp.com.evil.example/image.png",
+            "https://static2.klipy.com.evil.example/image.gif",
             "https://evil.example/image.png",
             "https://user:password@cdn.discordapp.com/image.png",
             "https://cdn.discordapp.com:444/image.png",
             "https://127.0.0.1/image.png",
         ] {
-            assert!(validate_discord_url(&Url::parse(url).unwrap()).is_err());
+            assert!(validate_image_url(&Url::parse(url).unwrap()).is_err());
         }
     }
 }
