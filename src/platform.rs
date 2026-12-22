@@ -43,6 +43,13 @@ pub struct User {
     pub display_name: String,
 }
 
+/// An image already downloaded and validated by a platform adapter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IncomingImage {
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// A message already accepted by an adapter's platform-specific trigger rules.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingMessage {
@@ -50,6 +57,7 @@ pub struct IncomingMessage {
     pub content: String,
     pub conversation_id: String,
     pub message_id: String,
+    pub images: Vec<IncomingImage>,
     /// Model-only context used when a call contains no user text.
     pub empty_prompt: String,
 }
@@ -66,9 +74,15 @@ impl IncomingMessage {
             content: content.into(),
             conversation_id: conversation_id.into(),
             message_id: message_id.into(),
+            images: Vec::new(),
             empty_prompt: "（使用者剛才呼叫你，但訊息沒有其他文字。請以角色身分自然地回應。）"
                 .to_owned(),
         }
+    }
+
+    pub fn with_images(mut self, images: Vec<IncomingImage>) -> Self {
+        self.images = images;
+        self
     }
 
     pub fn with_empty_prompt(mut self, empty_prompt: impl Into<String>) -> Self {

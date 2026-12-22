@@ -10,12 +10,13 @@
 
 | 模組 | 職責 |
 | --- | --- |
-| `src/platform.rs` | 平台無關的使用者身分、觸發訊息、歷史訊息，以及 `ConversationContext`、`StreamingReply`、typing guard 介面。 |
+| `src/platform.rs` | 平台無關的使用者身分、觸發訊息與圖片、歷史訊息，以及 `ConversationContext`、`StreamingReply`、typing guard 介面。 |
 | `src/bot.rs` | 非主人 filter、歷史與記憶載入、AI 串流、工具執行回合、輸出轉換及記憶更新順序；不引用 Poise 或 Serenity。 |
 | `src/commands.rs` | 主人專用的 persona 與使用者記憶 CRUD slash commands；所有結果皆為 ephemeral 回覆。 |
 | `src/persona.rs` | 保存有效 persona、原子寫入檔案，並將更新即時同步給後續 AI 請求。 |
 | `src/tools.rs` | 原生 tool calling 的工具描述、參數驗證與執行；提供台灣時間、日期與已知 URL 的網頁讀取。 |
 | `src/web.rs` | 安全下載 HTTP(S) 網頁、移除 HTML 雜訊、轉成純文字並限制實際送入模型的長度。 |
+| `src/image.rs` | 驗證 Discord CDN URL，下載觸發訊息的圖片附件，並限制數量、大小、逾時與實際格式。 |
 | `src/discord.rs` | Discord 原生標注與回覆觸發、私訊授權、歷史訊息查詢、typing、送出與編輯訊息，以及 Discord 的標注防護。 |
 | `src/main.rs` | 選擇並啟動 adapter；註冊 Discord slash commands、設定主人授權並啟動 Discord gateway。 |
 | `src/config.rs` | 共用的 AI／persona／history 設定，以及獨立載入的 `DiscordConfig`。其他 adapter 不需要提供 `DISCORD_TOKEN`。 |
@@ -31,7 +32,7 @@
 5. 平台支援編輯時，可在 `update` 節流編輯，並在 `finish` 強制同步最終文字。平台不支援或不宜逐段編輯時，應在 adapter 緩衝 `update`，於 `finish` 一次送出完整內容，不要每個 token 送一則訊息。
 6. typing 以 guard 生命週期管理；guard 被 drop 時必須停止或停止更新 typing 狀態。
 
-目前共用介面只涵蓋文字對話，尚未抽象附件、圖片、語音、reaction、slash command 或多平台帳號連結。新增第一個非 Discord adapter 時，應先用該平台的實際事件與傳輸能力檢查介面，再決定是否拆成 workspace crate 或用 Cargo features 隔離相依套件。
+目前共用介面只涵蓋文字對話與觸發訊息的圖片輸入，尚未抽象歷史圖片、其他附件、語音、reaction、slash command 或多平台帳號連結。新增第一個非 Discord adapter 時，應先用該平台的實際事件與傳輸能力檢查介面，再決定是否拆成 workspace crate 或用 Cargo features 隔離相依套件。
 
 ## 功能
 
@@ -40,6 +41,7 @@
 - 私訊不需要標注或回覆即可觸發。預設只允許 bot 主人，設定 `DM_ALLOW_ALL_USERS=true` 可開放所有真人使用者；未授權的私訊會直接忽略，即使內容標注或回覆 bot 也不會觸發。
 - 忽略自己與其他 bot 的訊息，避免回覆迴圈。
 - 讀取觸發訊息之前的近期聊天記錄，附上顯示名稱以區分說話者；訊息數量與時間限制同時生效，超過任一限制就不放入上下文。
+- 使用者可在標注、回覆 bot 或獲授權的私訊中附圖，由多模態模型回答圖片相關問題；支援純圖片或圖片加文字。
 - 為每位使用者維護獨立 Markdown 長期筆記，回覆時自然參考其個性、長期興趣與偏好。
 - 對話後使用 AI 整理筆記，不記錄單次戰績、日期行程或臨時狀態等瑣事。
 - 以 Discord user ID 辨識 bot 主人。非主人的訊息會先依發言意圖分類；預設正常回覆，只有複雜疑難排解、深入分析、完整教學、長文整理或其他明確工具型任務，才以同一角色設定生成貼近主題的簡短回應，不讀取近期聊天記錄或長期筆記。簡短生活提問、閒聊式意見、單純狀態回報與日常對話仍正常回覆。
@@ -54,7 +56,17 @@
 - 提供 `/ping` 檢查 slash command 是否正常。
 - 主人可用 `/persona`、`/memory` 管理角色設定與使用者記憶；角色設定變更立即生效，管理結果以私密回覆呈現。
 
-目前只傳送文字與純文字聊天記錄給 AI，不處理圖片、附件或語音；網頁工具只接受 HTML 與純文字，不會下載圖片、PDF 或執行 JavaScript。
+目前送給 AI 的近期聊天記錄仍只有純文字；圖片只取自本次觸發訊息，不會讀取歷史訊息、embed、貼圖、其他附件或語音。網頁工具只接受 HTML 與純文字，不會下載圖片、PDF 或執行 JavaScript。
+
+### 圖片讀取限制與安全性
+
+- 每次最多處理兩張圖片，每張原始資料上限 5 MiB；支援 JPEG、PNG、GIF 與 WebP，其他圖片格式會收到錯誤回覆。
+- 只下載 HTTPS `cdn.discordapp.com` 與 `media.discordapp.net` 的附件 URL，不接受 redirect 或憑證，停用 proxy，連線 timeout 為 10 秒、每次下載總 timeout 為 30 秒。
+- 若有 HTTP `Content-Length` 會先檢查，並限制串流下載的實際位元組數，再依檔案簽名辨識格式，不信任副檔名或 Discord 提供的 MIME type。
+- 圖片會在記憶體中轉成 base64 data URL，與觸發訊息文字一起送給設定的 OpenAI 相容服務。模型與供應商必須支援 Chat Completions 的 `image_url` 多模態輸入，否則圖片請求會失敗。
+- 近期歷史圖片不會加入後續請求。工具執行回合仍會保留本次觸發圖片，讓模型使用工具後再完成回答。
+- 非主人 filter 仍只分析文字。圖片加文字時沿用文字分類結果；純圖片與原本只標注而無文字的訊息一樣，不經非主人 filter。
+- 圖片原始資料與 base64 不會寫入日誌、本機長期筆記或記憶整理請求。記憶整理 transcript 只保留「使用者另附圖片」的文字標記。
 
 ### 網頁讀取限制與安全性
 
@@ -68,7 +80,7 @@ HTML 會移除 script、style、noscript、nav、footer、aside、表單、嵌�
 
 - 建議使用目前 stable Rust；本專案已使用 Rust 1.95 完成驗證。Poise 本身的最低版本需求為 Rust 1.82，但新版相依套件可能需要較新的 toolchain。
 - 一個 Discord application/bot token。
-- OpenAI 或其他 OpenAI 相容服務的 API key 與模型名稱。正常回覆流程會提供時間與日期工具，因此模型及供應商必須支援 Chat Completions 原生 function/tool calling。
+- OpenAI 或其他 OpenAI 相容服務的 API key 與模型名稱。正常回覆流程會提供時間與日期工具，因此模型及供應商必須支援 Chat Completions 原生 function/tool calling；使用圖片讀取時，另須支援 `image_url` 多模態輸入。此專案已以 `qwen4-35b-a3b` 驗證圖片輸入。
 
 ## Discord 設定
 
@@ -194,9 +206,9 @@ AI 回覆會在 Discord 長訊息拆分前固定使用 OpenCC `s2twp` 配置轉�
 
 ## 隱私與費用
 
-觸發時，角色設定、觸發訊息、觸發者的現有筆記，以及設定數量與時限內可讀取的近期頻道或私訊文字會傳給所設定的 AI 服務。使用網頁工具時，工具擷取的精簡網頁正文也會在後續 AI 請求中傳給同一服務。非主人的當前訊息也會單獨傳給 filter；簡短回應模式只傳角色設定與當前訊息，不傳聊天記錄或筆記。回覆後的筆記整理也會傳送正常流程中的對話資料。未授權的私訊會在進入這些流程之前被忽略。請只在伺服器成員知悉並同意的環境啟用，開放公開私訊前也應告知使用者，並留意 AI 供應商的資料政策與 API 費用。
+觸發時，角色設定、觸發訊息的文字與本次圖片附件、觸發者的現有筆記，以及設定數量與時限內可讀取的近期頻道或私訊文字會傳給所設定的 AI 服務。使用網頁工具時，工具擷取的精簡網頁正文也會在後續 AI 請求中傳給同一服務。非主人的當前訊息文字也會單獨傳給 filter，圖片不會傳給 filter；簡短回應模式只傳角色設定與當前訊息，不傳聊天記錄或筆記。回覆後的筆記整理也會傳送正常流程中的對話資料。未授權的私訊會在進入這些流程之前被忽略。請只在伺服器成員知悉並同意的環境啟用，開放公開私訊前也應告知使用者，並留意 AI 供應商的資料政策與 API 費用。
 
-Bot 會把整理後的長期使用者資料持續保存在本機 `memory/user/*.md`，但不會儲存完整對話記錄。Unix 系統會將筆記目錄權限設為 `0700`、筆記檔設為 `0600`。筆記整理資料會附 Discord user ID，以區分顯示名稱相同的使用者。請妥善保護這些檔案，不要提交到版本控制或公開分享；刪除檔案即不會在後續回覆中載入該份記憶。
+Bot 會把整理後的長期使用者資料持續保存在本機 `memory/user/*.md`，但不會儲存完整對話記錄。圖片原始資料只用於當次回覆流程，不會另存成附件檔案。Unix 系統會將筆記目錄權限設為 `0700`、筆記檔設為 `0600`。筆記整理資料會附 Discord user ID，以區分顯示名稱相同的使用者。請妥善保護這些檔案，不要提交到版本控制或公開分享；刪除檔案即不會在後續回覆中載入該份記憶。
 
 請勿提交 `.env`、Discord token 或 API key；`.gitignore` 已排除本機 `.env`。
 

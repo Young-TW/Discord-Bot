@@ -132,10 +132,11 @@ impl Bot {
         };
         let target_id = &message.author.id;
         let target_name = &message.author.display_name;
-        history.push(ChatMessage::identified_user(
+        history.push(ChatMessage::identified_user_with_images(
             target_name,
             target_id.clone(),
             prompt,
+            message.images,
         ));
 
         let user_memory = match self
@@ -344,7 +345,7 @@ mod tests {
     use super::*;
     use crate::{
         config::AiConfig,
-        platform::{TypingIndicator, User},
+        platform::{IncomingImage, TypingIndicator, User},
     };
 
     #[derive(Default)]
@@ -489,8 +490,8 @@ mod tests {
             history[0].author_id.as_ref().unwrap(),
             &UserId::new("matrix", "@alice:example.org")
         );
-        assert_eq!(history[0].content, "Alice: 你好");
-        assert_eq!(history[1].content, "收到");
+        assert_eq!(history[0].content.as_text(), Some("Alice: 你好"));
+        assert_eq!(history[1].content.as_text(), Some("收到"));
     }
 
     #[tokio::test]
@@ -551,6 +552,89 @@ mod tests {
             vec![AI_ERROR_REPLY.to_owned()]
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn image_only_messages_use_the_image_prompt_and_multimodal_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_json_request(&mut stream).await;
+            stream
+                .write_all(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"看到了。\"}}]}\n\ndata: [DONE]\n\n"
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            request
+        });
+
+        let user_id = UserId::new("test", "user-1");
+        let bot = Bot {
+            ai: AiClient::new(AiConfig {
+                api_key: "test-key".to_owned(),
+                base_url: format!("http://{address}"),
+                model: "test-model".to_owned(),
+                persona: "test persona".to_owned(),
+                request_timeout: Duration::from_secs(1),
+            })
+            .unwrap(),
+            config: BotConfig {
+                bot_owner_ids: HashSet::from([user_id.clone()]),
+                context_message_count: 0,
+                context_message_timeout: Duration::from_secs(300),
+            },
+            output_converter: OutputConverter::default(),
+            user_memory: UserMemoryStore::new(
+                std::env::temp_dir()
+                    .join("opencode")
+                    .join(format!("bot-image-test-{}", std::process::id())),
+            ),
+            tools: ToolRegistry::new().unwrap(),
+        };
+        let context = TestConversation::default();
+        let message = IncomingMessage::new(
+            User {
+                id: user_id,
+                username: "test-user".to_owned(),
+                display_name: "Test User".to_owned(),
+            },
+            "",
+            "room-1",
+            "event-1",
+        )
+        .with_empty_prompt("請描述這張圖片。")
+        .with_images(vec![IncomingImage {
+            media_type: "image/png".to_owned(),
+            bytes: vec![0, 1, 2, 253],
+        }]);
+
+        bot.respond_to_message(&context, message).await;
+
+        let request = server.await.unwrap();
+        let messages = request["messages"].as_array().unwrap();
+        let user_message = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "user")
+            .unwrap();
+        assert_eq!(
+            user_message["content"],
+            serde_json::json!([
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AAEC/Q=="}
+                },
+                {"type": "text", "text": "Test User: 請描述這張圖片。"}
+            ])
+        );
+        assert_eq!(
+            context.replies.lock().unwrap().clone(),
+            vec!["看到了。".to_owned()]
+        );
+        assert!(context.sent.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -24,6 +24,9 @@ const DISCORD_STREAM_EDIT_INTERVAL: Duration = Duration::from_secs(1);
 const EMPTY_MESSAGE_PROMPT: &str = "（你剛才被標注，或對方使用 Discord 回覆功能回應你，但訊息沒有其他文字。請以角色身分自然地回應。）";
 const EMPTY_DM_PROMPT: &str =
     "（使用者透過 Discord 私訊聯絡你，但訊息沒有其他文字。請以角色身分自然地回應。）";
+const EMPTY_IMAGE_PROMPT: &str =
+    "（使用者呼叫你並附上圖片，但沒有其他文字。請觀察實際提供的圖片，以角色身分自然地回應。）";
+const IMAGE_INPUT_ERROR_REPLY: &str = "抱歉，我沒辦法讀取你附上的圖片。目前支援 JPEG、PNG、GIF 與 WebP，每次最多兩張，每張上限 5 MiB。";
 
 pub async fn event_handler(
     framework: poise::FrameworkContext<'_, Data, Error>,
@@ -57,13 +60,30 @@ pub async fn event_handler(
         }
 
         let context = DiscordConversation::new(ctx, new_message, bot_id);
+        let images = match crate::image::download_attachments(&new_message.attachments).await {
+            Ok(images) => images,
+            Err(error) => {
+                tracing::warn!(
+                    error = ?error,
+                    conversation_id = %new_message.channel_id,
+                    message_id = %new_message.id,
+                    "failed to download message images"
+                );
+                context.send_text(IMAGE_INPUT_ERROR_REPLY).await?;
+                return Ok(());
+            }
+        };
+        let has_images = !images.is_empty();
         let message = IncomingMessage::new(
             author,
             strip_bot_mention(&new_message.content, bot_id),
             new_message.channel_id.to_string(),
             new_message.id.to_string(),
         )
-        .with_empty_prompt(if is_dm {
+        .with_images(images)
+        .with_empty_prompt(if has_images {
+            EMPTY_IMAGE_PROMPT
+        } else if is_dm {
             EMPTY_DM_PROMPT
         } else {
             EMPTY_MESSAGE_PROMPT

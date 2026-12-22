@@ -3,6 +3,7 @@ mod bot;
 mod commands;
 mod config;
 mod discord;
+mod image;
 mod memory;
 mod output;
 mod persona;
